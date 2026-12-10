@@ -74,13 +74,14 @@ struct Cursor {
         }
     }
 
-    bool skip_val(uint32_t vt) {
+    bool skip_val(uint32_t vt, int depth = 0) {
+        if (depth > 8) return false;
         if (vt == GGUF_TYPE_ARRAY) {
             uint32_t et = 0;
             uint64_t cnt = 0;
-            if (!read(et) || !read(cnt)) return false;
+            if (!read(et) || !read(cnt) || cnt > 10000000ULL) return false;
             for (uint64_t i = 0; i < cnt; ++i) {
-                if (!skip_val(et)) return false;
+                if (!skip_val(et, depth + 1)) return false;
             }
             return true;
         }
@@ -285,21 +286,49 @@ bool GgufFile::load(const std::string& path, std::string& err) {
             return false;
         }
         t.type = static_cast<GgmlType>(ttype);
-        size_t n_elems = 1;
-        for (int64_t d : t.dims) n_elems *= static_cast<size_t>(d);
         size_t bs = ggml_block_size(t.type);
         size_t tb = ggml_type_bytes(t.type);
-        t.nbytes = (bs > 0) ? ((n_elems / bs) * tb) : 0;
+        if (bs == 0 || tb == 0) {
+            err = "Unsupported GGUF tensor type " + std::to_string(ttype) + " for " + t.name;
+            close();
+            return false;
+        }
+        uint64_t n_elems = 1;
+        for (int64_t d : t.dims) {
+            if (d <= 0 || static_cast<uint64_t>(d) > (UINT64_MAX / n_elems)) {
+                err = "Invalid/overflowing tensor dimension for " + t.name;
+                close();
+                return false;
+            }
+            n_elems *= static_cast<uint64_t>(d);
+        }
+        if (n_elems % bs != 0 || (n_elems / bs) > (UINT64_MAX / tb)) {
+            err = "Invalid tensor block alignment/size for " + t.name;
+            close();
+            return false;
+        }
+        t.nbytes = static_cast<size_t>((n_elems / bs) * tb);
         parsed.push_back(std::move(t));
     }
 
     uint64_t alignment = static_cast<uint64_t>(get_int("general.alignment", 32));
-    if (alignment == 0) alignment = 32;
-    data_offset = (cur.pos + alignment - 1) / alignment * alignment;
+    if (alignment == 0 || alignment > 65536) alignment = 32;
+    if (cur.pos > UINT64_MAX - alignment) {
+        err = "GGUF header alignment overflow";
+        close();
+        return false;
+    }
+    data_offset = ((cur.pos + alignment - 1) / alignment) * alignment;
+    if (data_offset > mmap_size) {
+        err = "GGUF data offset exceeds file size";
+        close();
+        return false;
+    }
 
     const auto* base = static_cast<const uint8_t*>(mmap_ptr);
+    const size_t avail = mmap_size - static_cast<size_t>(data_offset);
     for (auto& t : parsed) {
-        if (data_offset + t.offset + t.nbytes > mmap_size) {
+        if (t.offset > avail || t.nbytes > avail - static_cast<size_t>(t.offset)) {
             err = "Tensor out of file bounds: " + t.name;
             close();
             return false;

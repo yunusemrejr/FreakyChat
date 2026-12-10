@@ -1,6 +1,7 @@
 #include "simd_kernels.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -19,7 +20,7 @@
 
 namespace freaky {
 
-static int g_engine_threads = 0;
+static std::atomic<int> g_engine_threads{0};
 
 int detect_physical_cores() {
     // Parse Linux /sys/devices/system/cpu/cpu*/topology/core_id for exact Zen 3 physical core count
@@ -44,20 +45,22 @@ void set_engine_threads(int n) {
     if (n <= 0) {
         n = detect_physical_cores();
     }
-    g_engine_threads = n;
+    g_engine_threads.store(n, std::memory_order_relaxed);
 #if defined(_OPENMP)
     omp_set_num_threads(n);
 #endif
 }
 
 int get_engine_threads() {
-    if (g_engine_threads <= 0) {
-        g_engine_threads = detect_physical_cores();
+    int t = g_engine_threads.load(std::memory_order_relaxed);
+    if (t <= 0) {
+        t = detect_physical_cores();
+        g_engine_threads.store(t, std::memory_order_relaxed);
 #if defined(_OPENMP)
-        omp_set_num_threads(g_engine_threads);
+        omp_set_num_threads(t);
 #endif
     }
-    return g_engine_threads;
+    return t;
 }
 
 // ============================================================================

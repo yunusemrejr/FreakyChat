@@ -143,25 +143,29 @@ impl ContextGovernor {
         });
     }
 
-    /// Strip `<think>...</think>` reasoning traces from historical assistant messages
-    /// when `preserve_thinking_history == false`. Returns cleaned text + estimated saved chars.
+    /// Strip all `<think>...</think>` (and unclosed `<think>...`) reasoning traces from historical
+    /// assistant messages when `preserve_thinking_history == false`.
     pub fn prune_historical_thinking(&mut self, content: &str) -> String {
         if self.preserve_thinking_history {
             return content.to_string();
         }
-        if let (Some(start), Some(end)) = (content.find("<think>"), content.find("</think>"))
-            && end > start
-        {
-            let before = &content[..start];
-            let after = content[end + "</think>".len()..].trim_start();
-            let removed_chars = (end + "</think>".len()) - start;
-            self.pruned_think_tokens += removed_chars / 4;
-            if before.trim().is_empty() {
-                return after.to_string();
+        let mut out = String::with_capacity(content.len());
+        let mut rest = content;
+        while let Some(start) = rest.find("<think>") {
+            out.push_str(&rest[..start]);
+            let after_open = &rest[start + "<think>".len()..];
+            if let Some(end) = after_open.find("</think>") {
+                self.pruned_think_tokens += (end + "<think></think>".len()) / 4;
+                rest = after_open[end + "</think>".len()..].trim_start();
+            } else {
+                // Unclosed thinking block — drop remainder
+                self.pruned_think_tokens += (after_open.len() + "<think>".len()) / 4;
+                rest = "";
+                break;
             }
-            return format!("{}{}", before.trim_end(), if after.is_empty() { "" } else { "\n" }) + after;
         }
-        content.to_string()
+        out.push_str(rest);
+        out.trim().to_string()
     }
 
     /// Inspect live system RAM + CPU load + KV fill ratio and return dynamic adjustment recommendation.
@@ -239,6 +243,7 @@ impl ContextGovernor {
         // Restore full physical-core threads when system is comfortable
         if self.active_threads < self.max_threads && host.avail_ram_gb >= 6.5 {
             self.active_threads = self.max_threads;
+            crate::ffi::set_num_threads(self.active_threads);
         }
         self.pressure = if fill >= 0.65 { PressureState::Tight } else { PressureState::Nominal };
         ContextAction::None

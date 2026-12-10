@@ -100,17 +100,25 @@ FreakyEngine* freaky_load_gguf(
     char* err_buf,
     size_t err_buf_len
 ) {
-    if (!gguf_path) { copy_err("Null gguf_path", err_buf, err_buf_len); return nullptr; }
-    freaky::set_engine_threads(n_threads);
-    auto eng = std::make_unique<FreakyEngine>();
-    eng->is_basil = false;
-    eng->ar = std::make_unique<freaky::TransformerEngine>();
-    std::string err;
-    if (!eng->ar->load(gguf_path, n_ctx, static_cast<FreakyKvQuant>(kv_quant), err)) {
-        copy_err(err, err_buf, err_buf_len);
+    try {
+        if (!gguf_path) { copy_err("Null gguf_path", err_buf, err_buf_len); return nullptr; }
+        freaky::set_engine_threads(n_threads);
+        auto eng = std::make_unique<FreakyEngine>();
+        eng->is_basil = false;
+        eng->ar = std::make_unique<freaky::TransformerEngine>();
+        std::string err;
+        if (!eng->ar->load(gguf_path, n_ctx, static_cast<FreakyKvQuant>(kv_quant), err)) {
+            copy_err(err, err_buf, err_buf_len);
+            return nullptr;
+        }
+        return eng.release();
+    } catch (const std::exception& e) {
+        copy_err(e.what(), err_buf, err_buf_len);
+        return nullptr;
+    } catch (...) {
+        copy_err("Unknown C++ exception in freaky_load_gguf", err_buf, err_buf_len);
         return nullptr;
     }
-    return eng.release();
 }
 
 FreakyEngine* freaky_load_basil(
@@ -123,17 +131,25 @@ FreakyEngine* freaky_load_basil(
     char* err_buf,
     size_t err_buf_len
 ) {
-    if (!model_dir) { copy_err("Null model_dir", err_buf, err_buf_len); return nullptr; }
-    freaky::set_engine_threads(n_threads);
-    auto eng = std::make_unique<FreakyEngine>();
-    eng->is_basil = true;
-    eng->basil = std::make_unique<freaky::BasilEngine>();
-    std::string err;
-    if (!eng->basil->load(model_dir, n_ctx, static_cast<FreakyBasilQuant>(basil_quant), progress_cb, progress_user_data, err)) {
-        copy_err(err, err_buf, err_buf_len);
+    try {
+        if (!model_dir) { copy_err("Null model_dir", err_buf, err_buf_len); return nullptr; }
+        freaky::set_engine_threads(n_threads);
+        auto eng = std::make_unique<FreakyEngine>();
+        eng->is_basil = true;
+        eng->basil = std::make_unique<freaky::BasilEngine>();
+        std::string err;
+        if (!eng->basil->load(model_dir, n_ctx, static_cast<FreakyBasilQuant>(basil_quant), progress_cb, progress_user_data, err)) {
+            copy_err(err, err_buf, err_buf_len);
+            return nullptr;
+        }
+        return eng.release();
+    } catch (const std::exception& e) {
+        copy_err(e.what(), err_buf, err_buf_len);
+        return nullptr;
+    } catch (...) {
+        copy_err("Unknown C++ exception in freaky_load_basil", err_buf, err_buf_len);
         return nullptr;
     }
-    return eng.release();
 }
 
 void freaky_free(FreakyEngine* engine) {
@@ -228,8 +244,12 @@ int32_t freaky_generate_ar(
     void* user_data,
     FreakyGenStats* out_stats
 ) {
-    if (!engine || engine->is_basil || !engine->ar || !params) return -1;
-    return engine->ar->generate(prompt_tokens, n_prompt, kv_prefix_keep, *params, cb, user_data, out_stats);
+    try {
+        if (!engine || engine->is_basil || !engine->ar || !params) return -1;
+        return engine->ar->generate(prompt_tokens, n_prompt, kv_prefix_keep, *params, cb, user_data, out_stats);
+    } catch (...) {
+        return -1;
+    }
 }
 
 int32_t freaky_generate_basil(
@@ -242,8 +262,12 @@ int32_t freaky_generate_basil(
     void* user_data,
     FreakyGenStats* out_stats
 ) {
-    if (!engine || !engine->is_basil || !engine->basil || !params) return -1;
-    return engine->basil->generate(prompt_tokens, n_prompt, *params, commit_cb, diff_cb, user_data, out_stats);
+    try {
+        if (!engine || !engine->is_basil || !engine->basil || !params) return -1;
+        return engine->basil->generate(prompt_tokens, n_prompt, *params, commit_cb, diff_cb, user_data, out_stats);
+    } catch (...) {
+        return -1;
+    }
 }
 
 double freaky_benchmark_simd(int32_t n_threads) {

@@ -178,8 +178,9 @@ unsafe extern "C" {
 }
 
 pub fn cstr_buf_to_string(buf: &[c_char]) -> String {
-    let ptr = buf.as_ptr();
-    unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let bytes: Vec<u8> = buf[..len].iter().map(|&c| c as u8).collect();
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 #[derive(Debug, Clone)]
@@ -504,6 +505,9 @@ impl Engine {
         ) -> c_int {
             let st = unsafe { &mut *(ud as *mut State<FT, FD>) };
             let n = len.max(0) as usize;
+            if n == 0 || toks.is_null() || conf.is_null() || frozen.is_null() {
+                return 0;
+            }
             let frame = DiffusionFrame {
                 tokens: unsafe { std::slice::from_raw_parts(toks, n) }.to_vec(),
                 conf: unsafe { std::slice::from_raw_parts(conf, n) }.to_vec(),

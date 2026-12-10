@@ -339,6 +339,7 @@ fn urlencoding(s: &str) -> String {
 
 /// Inspect any HuggingFace repo for compatibility with FreakyChat's C++20 Ryzen engine
 pub fn inspect_hf_repo(repo_id: &str, cpu: &CpuInfo) -> Result<HfInspectResult> {
+    validate_repo_id(repo_id)?;
     let client = http_client()?;
     let url = format!("https://huggingface.co/api/models/{repo_id}?blobs=true");
     let info: HfApiModel = client
@@ -496,6 +497,42 @@ fn extract_model_type(cfg_txt: &str) -> String {
     "unknown".into()
 }
 
+pub fn validate_repo_id(repo_id: &str) -> Result<()> {
+    let parts: Vec<&str> = repo_id.split('/').collect();
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
+        bail!("Invalid HuggingFace repo id (expected 'owner/repo'): {repo_id}");
+    }
+    for p in parts {
+        if p == "." || p == ".." || !p.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')) {
+            bail!("Unsafe characters in HuggingFace repo id: {repo_id}");
+        }
+    }
+    Ok(())
+}
+
+pub fn safe_join_rel(base: &Path, rel_path: &str) -> Result<PathBuf> {
+    use std::path::Component;
+    if rel_path.is_empty() || rel_path.contains('\0') {
+        bail!("Empty or invalid relative path");
+    }
+    let rel = Path::new(rel_path);
+    let mut out = base.to_path_buf();
+    let mut has_component = false;
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => {
+                out.push(seg);
+                has_component = true;
+            }
+            _ => bail!("Unsafe path traversal segment in HuggingFace file path: {rel_path}"),
+        }
+    }
+    if !has_component {
+        bail!("Empty file path: {rel_path}");
+    }
+    Ok(out)
+}
+
 /// Resumable streaming download of a HuggingFace repo's selected files into the local models dir
 pub fn download_hf_files<F>(
     repo_id: &str,
@@ -505,6 +542,7 @@ pub fn download_hf_files<F>(
 where
     F: FnMut(DownloadProgress),
 {
+    validate_repo_id(repo_id)?;
     let folder_key = repo_id.replace('/', "__");
     let dest_dir = models_root_dir().join(&folder_key);
     fs::create_dir_all(&dest_dir)?;
@@ -516,7 +554,7 @@ where
 
     let total_files = files.len();
     for (idx, rel_path) in files.iter().enumerate() {
-        let final_path = dest_dir.join(rel_path);
+        let final_path = safe_join_rel(&dest_dir, rel_path)?;
         if let Some(parent) = final_path.parent() {
             fs::create_dir_all(parent)?;
         }

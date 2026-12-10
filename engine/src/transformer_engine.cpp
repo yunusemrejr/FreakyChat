@@ -99,6 +99,7 @@ void KvCache::store(int layer, int pos, const float* k, const float* v) {
 }
 
 float KvCache::dot_k(int layer, int pos, int kv_head, const float* q_head) const {
+    if (layer < 0 || layer >= n_layers || pos < 0 || pos >= max_ctx || kv_head < 0 || kv_head >= n_kv_heads) return 0.0f;
     const size_t slot = static_cast<size_t>(layer) * static_cast<size_t>(max_ctx) + static_cast<size_t>(pos);
     if (quant == FREAKY_KV_Q8_0) {
         const size_t nb = static_cast<size_t>(kv_dim / 32);
@@ -109,6 +110,7 @@ float KvCache::dot_k(int layer, int pos, int kv_head, const float* q_head) const
 }
 
 void KvCache::accum_v(int layer, int pos, int kv_head, float weight, float* out_head) const {
+    if (layer < 0 || layer >= n_layers || pos < 0 || pos >= max_ctx || kv_head < 0 || kv_head >= n_kv_heads) return;
     const size_t slot = static_cast<size_t>(layer) * static_cast<size_t>(max_ctx) + static_cast<size_t>(pos);
     if (quant == FREAKY_KV_Q8_0) {
         const size_t nb = static_cast<size_t>(kv_dim / 32);
@@ -191,8 +193,12 @@ bool TransformerEngine::load(const std::string& path, int n_ctx, FreakyKvQuant k
     if (!lm_head) lm_head = tok_embd; // tied embeddings
     const GgufTensor* out_norm_t = gguf.find_tensor("output_norm.weight");
 
-    if (!tok_embd || !lm_head || !out_norm_t || hidden_size <= 0 || n_phys_layers <= 0 || n_heads <= 0) {
-        err = "GGUF missing required core tensors or dimensions";
+    if (!tok_embd || !lm_head || !out_norm_t || hidden_size <= 0 || ffn_size <= 0 ||
+        n_phys_layers <= 0 || n_heads <= 0 || n_kv_heads <= 0 || head_dim <= 0 ||
+        (n_heads % n_kv_heads) != 0 || rope_dim <= 0 || rope_dim > head_dim ||
+        (hidden_size % 32) != 0 || (head_dim % 32) != 0 || (ffn_size % 32) != 0 ||
+        n_logical_layers > 512) {
+        err = "GGUF invalid or unsupported model dimensions";
         return false;
     }
 
@@ -234,6 +240,7 @@ bool TransformerEngine::load(const std::string& path, int n_ctx, FreakyKvQuant k
     }
 
     int active_ctx = (n_ctx > 0) ? std::min(n_ctx, max_ctx_model) : std::min(8192, max_ctx_model);
+    active_ctx = std::max(256, active_ctx);
     kv.allocate(n_logical_layers, active_ctx, n_kv_heads, head_dim, kv_quant);
     alloc_scratch();
 
@@ -684,9 +691,16 @@ int32_t TransformerEngine::generate(
 
         // Dynamic mid-generation KV compaction if hitting ceiling!
         if (kv.used >= kv.max_ctx - 2) {
-            int keep_rec = std::max(128, (kv.max_ctx * 3) / 4);
-            compact_kv(64, std::min(keep_rec, kv.used - 64));
-            st.kv_compactions++;
+            const int sink = std::min(64, kv.max_ctx / 4);
+            const int max_keep = std::max(32, kv.used - sink - 32);
+            const int keep_rec = std::min(max_keep, std::max(64, (kv.max_ctx * 5) / 8));
+            int after = compact_kv(sink, keep_rec);
+            if (after < kv.used || after < kv.max_ctx - 1) {
+                st.kv_compactions++;
+            }
+            if (kv.used >= kv.max_ctx) {
+                break; // Safety guard against OOB
+            }
         }
 
         int pos = kv.used;

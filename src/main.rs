@@ -435,4 +435,15 @@ mod tests {
         assert_eq!(*ids.last().unwrap(), 10);
         assert_eq!(tok.decode(&ids), "Hi world");
     }
+
+    #[test]
+    fn test_hf_path_traversal_blocked() {
+        assert!(hf::validate_repo_id("Rhine-AI/basil-1b").is_ok());
+        assert!(hf::validate_repo_id("../evil/repo").is_err());
+        assert!(hf::validate_repo_id("a/b/c").is_err());
+        let base = PathBuf::from("/tmp/models");
+        assert!(hf::safe_join_rel(&base, "tokenizer/tokenizer.json").is_ok());
+        assert!(hf::safe_join_rel(&base, "../../etc/passwd").is_err());
+        assert!(hf::safe_join_rel(&base, "/etc/passwd").is_err());
+    }
 }

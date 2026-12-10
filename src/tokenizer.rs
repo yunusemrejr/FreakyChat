@@ -166,10 +166,19 @@ impl FreakyTokenizer {
         let raw = fs::read_to_string(path).with_context(|| format!("Failed to read {}", path.display()))?;
         let parsed: HfTokJson = serde_json::from_str(&raw).context("Failed to parse HuggingFace tokenizer.json")?;
 
-        let max_id = parsed.model.vocab.values().copied()
+        let max_id_i32 = parsed
+            .model
+            .vocab
+            .values()
+            .copied()
             .chain(parsed.added_tokens.iter().map(|t| t.id))
+            .filter(|&id| id >= 0)
             .max()
-            .unwrap_or(0) as usize;
+            .unwrap_or(0);
+        if max_id_i32 > 2_000_000 {
+            anyhow::bail!("Tokenizer vocabulary ID out of safe bounds: {max_id_i32}");
+        }
+        let max_id = max_id_i32 as usize;
         let mut id_to_token = vec![String::new(); max_id + 1];
         let mut token_to_id = HashMap::with_capacity(max_id + 1);
 

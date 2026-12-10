@@ -178,6 +178,31 @@ bool parse_safetensors_header(
         }
         skip_ws(); if (pos < json.size() && json[pos] == ',') ++pos;
     }
+    const uint64_t payload_size = static_cast<uint64_t>(file_size) - data_start;
+    for (const auto& kv : entries) {
+        const auto& e = kv.second;
+        if (e.off_begin > e.off_end || e.off_end > payload_size) {
+            err = "Safetensors data_offsets out of bounds for " + kv.first;
+            return false;
+        }
+        size_t elem_sz = (e.dtype == "F32") ? 4 : ((e.dtype == "BF16" || e.dtype == "F16") ? 2 : 0);
+        if (elem_sz == 0) {
+            err = "Unsupported safetensors dtype '" + e.dtype + "' for " + kv.first;
+            return false;
+        }
+        uint64_t n = 1;
+        for (int64_t d : e.shape) {
+            if (d < 0 || static_cast<uint64_t>(d) > (UINT64_MAX / std::max<uint64_t>(1, n))) {
+                err = "Invalid tensor shape in safetensors for " + kv.first;
+                return false;
+            }
+            n *= static_cast<uint64_t>(d);
+        }
+        if (n * elem_sz > (e.off_end - e.off_begin)) {
+            err = "Truncated tensor data in safetensors for " + kv.first;
+            return false;
+        }
+    }
     return true;
 }
 
@@ -422,19 +447,29 @@ bool BasilEngine::load_from_fcq(const std::string& fcq_path, uint64_t expected_s
     const auto* base = static_cast<const uint8_t*>(weights_blob.ptr);
     FcqHeader hdr{};
     std::memcpy(&hdr, base, sizeof(hdr));
-    if (std::memcmp(hdr.magic, "FCQ1", 4) != 0 || hdr.version != 1) {
-        err = "Invalid FCQ magic/version";
+    if (std::memcmp(hdr.magic, "FCQ1", 4) != 0 || hdr.version != 1 || hdr.n_tensors > 4096) {
+        err = "Invalid FCQ magic/version/tensor count";
         return false;
     }
     if (expected_src_size > 0 && hdr.src_file_size != expected_src_size) {
         err = "Stale FCQ cache";
         return false;
     }
+    const size_t table_bytes = static_cast<size_t>(hdr.n_tensors) * sizeof(FcqTensorDesc);
+    if (sizeof(FcqHeader) + table_bytes > weights_blob.size) {
+        err = "Truncated FCQ tensor table";
+        return false;
+    }
 
     std::unordered_map<std::string, FcqTensorDesc> map;
     const auto* darr = reinterpret_cast<const FcqTensorDesc*>(base + sizeof(FcqHeader));
     for (uint32_t i = 0; i < hdr.n_tensors; ++i) {
-        map[std::string(darr[i].name)] = darr[i];
+        if (darr[i].offset > weights_blob.size || darr[i].nbytes > weights_blob.size - darr[i].offset) {
+            err = "FCQ tensor offset out of bounds";
+            return false;
+        }
+        size_t nlen = strnlen(darr[i].name, sizeof(darr[i].name));
+        map[std::string(darr[i].name, nlen)] = darr[i];
     }
 
     auto bind_w = [&](const std::string& name, BasilWeight& w) -> bool {
@@ -468,6 +503,10 @@ bool BasilEngine::load_from_fcq(const std::string& fcq_path, uint64_t expected_s
     std::vector<float> gate_v, log_rate_v;
     if (!load_f("backbone.loop_write.gate", gate_v)) return false;
     if (!load_f("backbone.loop_write.log_rate", log_rate_v)) return false;
+    if (static_cast<int>(gate_v.size()) < dim || static_cast<int>(log_rate_v.size()) < dim) {
+        err = "Invalid loop_write gate/log_rate length";
+        return false;
+    }
     loop_delta.resize(dim);
     loop_alpha.resize(dim);
     for (int d = 0; d < dim; ++d) {
@@ -512,7 +551,7 @@ bool BasilEngine::load_from_safetensors(const std::string& st_path, std::string&
 
     auto bind_w = [&](const std::string& name, BasilWeight& w) -> bool {
         auto it = map.find(name);
-        if (it == map.end()) { err = "Missing safetensors tensor: " + name; return false; }
+        if (it == map.end() || it->second.shape.size() < 2) { err = "Missing or non-2D safetensors tensor: " + name; return false; }
         w.data = base + it->second.off_begin;
         w.type = (it->second.dtype == "F32") ? GGML_TYPE_F32 : (it->second.dtype == "F16" ? GGML_TYPE_F16 : GGML_TYPE_BF16);
         w.rows = static_cast<int>(it->second.shape[0]);
@@ -538,6 +577,10 @@ bool BasilEngine::load_from_safetensors(const std::string& st_path, std::string&
     std::vector<float> gate_v, log_rate_v;
     if (!load_f("backbone.loop_write.gate", gate_v)) return false;
     if (!load_f("backbone.loop_write.log_rate", log_rate_v)) return false;
+    if (static_cast<int>(gate_v.size()) < dim || static_cast<int>(log_rate_v.size()) < dim) {
+        err = "Invalid loop_write gate/log_rate length";
+        return false;
+    }
     loop_delta.resize(dim);
     loop_alpha.resize(dim);
     for (int d = 0; d < dim; ++d) {
@@ -588,7 +631,6 @@ bool BasilEngine::load(
     dim          = parse_json_int(cfg, "dim", 2048);
     n_layers     = parse_json_int(cfg, "n_layers", 14);
     n_heads      = parse_json_int(cfg, "n_heads", 32);
-    head_dim     = dim / n_heads;
     cond_dim     = parse_json_int(cfg, "cond_dim", 128);
     mlp_dim      = dim * parse_json_int(cfg, "mlp_ratio", 4);
     block_size   = parse_json_int(cfg, "block_size", 32);
@@ -598,6 +640,14 @@ bool BasilEngine::load(
     noise_eps    = parse_json_float(cfg, "noise_eps", 1e-3f);
     default_loops = parse_json_int(cfg, "loop_inference_loops", 4);
     loophole     = (cfg.find("\"loophole\": false") == std::string::npos);
+
+    if (vocab_size <= 0 || dim <= 0 || (dim % 32) != 0 || n_layers <= 0 || n_heads <= 0 ||
+        (dim % n_heads) != 0 || cond_dim <= 0 || cond_dim > 128 || block_size <= 0 ||
+        default_loops < 1 || default_loops > 8 || loop_end > n_layers) {
+        err = "Invalid Basil-1B config.json dimensions";
+        return false;
+    }
+    head_dim = dim / n_heads;
 
     std::string st_path = model_dir + "/model.safetensors";
     struct stat st{};

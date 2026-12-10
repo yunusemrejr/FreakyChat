@@ -240,8 +240,19 @@ fn spawn_worker(
                 }
                 WorkerCmd::CompactKv { sink, keep_recent } => {
                     if let Some(eng) = &mut engine {
+                        let before = eng.kv_used().max(0) as usize;
                         let new_len = eng.kv_compact(sink, keep_recent);
-                        last_prompt_tokens.clear();
+                        let after = new_len.max(0) as usize;
+                        // Keep last_prompt_tokens aligned with the compacted [sink + recent] KV layout
+                        if after < before && last_prompt_tokens.len() >= before {
+                            let s = (sink.max(0) as usize).min(last_prompt_tokens.len());
+                            let r = after.saturating_sub(s).min(last_prompt_tokens.len().saturating_sub(s));
+                            let mut compacted = Vec::with_capacity(s + r);
+                            compacted.extend_from_slice(&last_prompt_tokens[..s]);
+                            let tail_start = last_prompt_tokens.len() - r;
+                            compacted.extend_from_slice(&last_prompt_tokens[tail_start..]);
+                            last_prompt_tokens = compacted;
+                        }
                         let _ = ev_tx.send(WorkerEvent::KvUpdated {
                             used: new_len.max(0),
                             capacity: eng.kv_capacity(),
