@@ -9,6 +9,7 @@ use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenizerKind {
+    Unigram,
     SentencePiece, // GGUF llama / Nanbeige4.3-3B (▁ prefix + scores + <0xXX> byte fallback)
     ByteLevelBpe,  // HuggingFace tokenizer.json (Basil-1B) & GGUF gpt2 (Qwen2/Qwen3/Llama3)
 }
@@ -19,11 +20,46 @@ pub struct ChatTurn {
     pub content: String,
 }
 
+#[derive(Default)]
+pub struct StreamDecoder {
+    pending: Vec<u8>,
+    emitted_any: bool,
+}
+
+impl StreamDecoder {
+    pub fn push(&mut self, tok: &FreakyTokenizer, id: i32) -> String {
+        let bytes = tok.decode_token_bytes(id, !self.emitted_any);
+        if !bytes.is_empty() { self.emitted_any = true; }
+        self.pending.extend(bytes);
+        let valid = match std::str::from_utf8(&self.pending) {
+            Ok(_) => self.pending.len(),
+            Err(e) => e.valid_up_to(),
+        };
+        let prefix = String::from_utf8(self.pending.drain(..valid).collect()).expect("valid UTF-8 prefix");
+        prefix
+    }
+
+    pub fn flush(&mut self, _tok: &FreakyTokenizer) -> String {
+        let tail = String::from_utf8_lossy(&self.pending).into_owned();
+        self.pending.clear();
+        tail
+    }
+}
+
+pub struct BuiltPrompt {
+    pub tokens: Vec<i32>,
+    pub stop_ids: Vec<i32>,
+    pub prefilled_think: bool,
+}
+
 pub struct FreakyTokenizer {
     pub kind: TokenizerKind,
     pub id_to_token: Vec<String>,
     pub token_to_id: HashMap<String, i32>,
     pub scores: Vec<f32>,
+    unk_id: Option<i32>,
+    byte_fallback: bool,
+    max_token_len: usize,
     pub merge_ranks: HashMap<(String, String), usize>,
     pub special_tokens: Vec<(String, i32)>,
     pub bos_id: i32,
@@ -86,11 +122,21 @@ struct HfTokJson {
     model: HfTokModel,
     #[serde(default)]
     added_tokens: Vec<HfAddedToken>,
+    #[serde(default)]
+    decoder: serde_json::Value,
+    #[serde(default)]
+    pre_tokenizer: serde_json::Value,
 }
 
 #[derive(Deserialize)]
 struct HfTokModel {
-    vocab: HashMap<String, i32>,
+    #[serde(rename = "type", default)]
+    model_type: String,
+    #[serde(default)]
+    unk_id: Option<i32>,
+    #[serde(default)]
+    byte_fallback: bool,
+    vocab: serde_json::Value,
     #[serde(default)]
     merges: Vec<serde_json::Value>,
 }
@@ -107,13 +153,15 @@ impl FreakyTokenizer {
     fn pretok_regex() -> Regex {
         // Unicode-aware GPT-4 / Qwen / Basil pre-tokenizer pattern (without lookahead; handled cleanly)
         Regex::new(
-            r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+"
+            r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+"
         ).unwrap()
     }
 
     pub fn from_gguf_json(json_str: &str) -> Result<Self> {
         let parsed: GgufTokJson = serde_json::from_str(json_str).context("Failed to parse GGUF tokenizer JSON")?;
-        let kind = if parsed.model == "gpt2" || !parsed.merges.is_empty() {
+        let kind = if parsed.model == "t5" || parsed.model == "unigram" {
+            TokenizerKind::Unigram
+        } else if parsed.model == "gpt2" || !parsed.merges.is_empty() {
             TokenizerKind::ByteLevelBpe
         } else {
             TokenizerKind::SentencePiece
@@ -145,8 +193,11 @@ impl FreakyTokenizer {
         let (byte_to_char, char_to_byte) = build_gpt2_byte_tables();
         Ok(Self {
             kind,
-            id_to_token: parsed.tokens,
             token_to_id,
+            max_token_len: parsed.tokens.iter().map(String::len).max().unwrap_or(0),
+            unk_id: parsed.tokens.iter().position(|t| t == "<unk>").map(|i| i as i32),
+            byte_fallback: parsed.tokens.iter().any(|t| t == "<0x00>"),
+            id_to_token: parsed.tokens,
             scores: parsed.scores,
             merge_ranks,
             special_tokens,
@@ -166,9 +217,59 @@ impl FreakyTokenizer {
         let raw = fs::read_to_string(path).with_context(|| format!("Failed to read {}", path.display()))?;
         let parsed: HfTokJson = serde_json::from_str(&raw).context("Failed to parse HuggingFace tokenizer.json")?;
 
-        let max_id_i32 = parsed
-            .model
-            .vocab
+        fn has_byte_level_decoder(value: &serde_json::Value) -> bool {
+            let kind = value.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            match kind {
+                "ByteLevel" => true,
+                "Sequence" => value.get("decoders").and_then(|v| v.as_array())
+                    .is_some_and(|items| items.iter().any(has_byte_level_decoder)),
+                _ => false,
+            }
+        }
+        fn has_sp_decoder(value: &serde_json::Value) -> bool {
+            let kind = value.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            match kind {
+                "Metaspace" | "ByteFallback" => true,
+                "Replace" => value.pointer("/pattern/String").and_then(|v| v.as_str()) == Some("▁")
+                    && value.get("content").and_then(|v| v.as_str()) == Some(" "),
+                "Sequence" => value.get("decoders").and_then(|v| v.as_array())
+                    .is_some_and(|items| items.iter().any(has_sp_decoder)),
+                _ => false,
+            }
+        }
+        let kind = if parsed.model.model_type == "Unigram" {
+            TokenizerKind::Unigram
+        } else if !has_byte_level_decoder(&parsed.decoder)
+            && (has_sp_decoder(&parsed.decoder) || parsed.pre_tokenizer.to_string().contains("Metaspace"))
+        {
+            TokenizerKind::SentencePiece
+        } else {
+            TokenizerKind::ByteLevelBpe
+        };
+        let (vocab, scores): (HashMap<String, i32>, Vec<f32>) = match &parsed.model.vocab {
+            serde_json::Value::Object(map) => {
+                let mut vocab = HashMap::new();
+                for (token, id) in map {
+                    let id = id.as_i64().and_then(|n| i32::try_from(n).ok()).ok_or_else(|| anyhow::anyhow!("Invalid tokenizer ID"))?;
+                    vocab.insert(token.clone(), id);
+                }
+                (vocab, Vec::new())
+            }
+            serde_json::Value::Array(items) => {
+                let mut vocab = HashMap::new();
+                let mut scores = Vec::new();
+                for (id, item) in items.iter().enumerate() {
+                    let pair = item.as_array().filter(|p| p.len() == 2).ok_or_else(|| anyhow::anyhow!("Invalid Unigram vocabulary entry"))?;
+                    let token = pair[0].as_str().ok_or_else(|| anyhow::anyhow!("Invalid Unigram token"))?;
+                    let score = pair[1].as_f64().ok_or_else(|| anyhow::anyhow!("Invalid Unigram score"))?;
+                    vocab.insert(token.to_string(), i32::try_from(id)?);
+                    scores.push(score as f32);
+                }
+                (vocab, scores)
+            }
+            _ => anyhow::bail!("Unsupported tokenizer vocabulary"),
+        };
+        let max_id_i32 = vocab
             .values()
             .copied()
             .chain(parsed.added_tokens.iter().map(|t| t.id))
@@ -182,7 +283,7 @@ impl FreakyTokenizer {
         let mut id_to_token = vec![String::new(); max_id + 1];
         let mut token_to_id = HashMap::with_capacity(max_id + 1);
 
-        for (tok, id) in parsed.model.vocab {
+        for (tok, id) in vocab {
             if id >= 0 && (id as usize) < id_to_token.len() {
                 id_to_token[id as usize] = tok.clone();
                 token_to_id.insert(tok, id);
@@ -224,10 +325,13 @@ impl FreakyTokenizer {
 
         let (byte_to_char, char_to_byte) = build_gpt2_byte_tables();
         Ok(Self {
-            kind: TokenizerKind::ByteLevelBpe,
+            kind,
+            max_token_len: id_to_token.iter().map(String::len).max().unwrap_or(0),
+            unk_id: parsed.model.unk_id.or_else(|| token_to_id.get("<unk>").copied()),
+            byte_fallback: parsed.model.byte_fallback,
             id_to_token,
             token_to_id,
-            scores: Vec::new(),
+            scores,
             merge_ranks,
             special_tokens,
             bos_id,
@@ -252,7 +356,7 @@ impl FreakyTokenizer {
             return Vec::new();
         }
         match self.kind {
-            TokenizerKind::SentencePiece => self.encode_sentencepiece(text, false),
+            TokenizerKind::SentencePiece | TokenizerKind::Unigram => self.encode_sentencepiece(text, false),
             TokenizerKind::ByteLevelBpe => self.encode_byte_bpe(text),
         }
     }
@@ -283,7 +387,7 @@ impl FreakyTokenizer {
                 if pos > 0 {
                     let chunk = &rest[..pos];
                     let ids = match self.kind {
-                        TokenizerKind::SentencePiece => self.encode_sentencepiece(chunk, is_first_piece && self.add_space_prefix),
+                        TokenizerKind::SentencePiece | TokenizerKind::Unigram => self.encode_sentencepiece(chunk, is_first_piece && self.add_space_prefix),
                         TokenizerKind::ByteLevelBpe => self.encode_byte_bpe(chunk),
                     };
                     out.extend(ids);
@@ -293,7 +397,7 @@ impl FreakyTokenizer {
                 is_first_piece = false;
             } else {
                 let ids = match self.kind {
-                    TokenizerKind::SentencePiece => self.encode_sentencepiece(rest, is_first_piece && self.add_space_prefix),
+                    TokenizerKind::SentencePiece | TokenizerKind::Unigram => self.encode_sentencepiece(rest, is_first_piece && self.add_space_prefix),
                     TokenizerKind::ByteLevelBpe => self.encode_byte_bpe(rest),
                 };
                 out.extend(ids);
@@ -315,6 +419,10 @@ impl FreakyTokenizer {
             } else {
                 norm.push(ch);
             }
+        }
+
+        if self.kind == TokenizerKind::Unigram {
+            return self.encode_unigram(&norm);
         }
 
         // Start with UTF-8 character symbols (falling back to <0xXX> bytes if unseen)
@@ -378,10 +486,72 @@ impl FreakyTokenizer {
         ids
     }
 
+    fn encode_unigram(&self, text: &str) -> Vec<i32> {
+        let n = text.len();
+        let mut best = vec![f64::NEG_INFINITY; n + 1];
+        let mut prev: Vec<Option<(usize, Vec<i32>)>> = vec![None; n + 1];
+        best[0] = 0.0;
+        let min_score = self.scores.iter().copied().filter(|s| s.is_finite())
+            .fold(0.0_f32, f32::min) as f64 - 10.0;
+        for (start, ch) in text.char_indices() {
+            if !best[start].is_finite() { continue; }
+            let char_end = start + ch.len_utf8();
+            let mut has_single = false;
+            for (offset, next) in text[start..].char_indices() {
+                let end = start + offset + next.len_utf8();
+                if end - start > self.max_token_len { break; }
+                if let Some(&id) = self.token_to_id.get(&text[start..end]) {
+                    if let Some(&score) = self.scores.get(id as usize) {
+                        if end == char_end { has_single = true; }
+                        let candidate = best[start] + score as f64;
+                        if candidate > best[end] {
+                            best[end] = candidate;
+                            prev[end] = Some((start, vec![id]));
+                        }
+                    }
+                }
+            }
+            if !has_single {
+                let bytes = &text.as_bytes()[start..char_end];
+                let fallback: Option<Vec<i32>> = if self.byte_fallback {
+                    bytes.iter().map(|b| self.token_id(&format!("<0x{b:02X}>"))).collect()
+                } else { None };
+                let ids = fallback.or_else(|| self.unk_id.map(|id| vec![id]));
+                if let Some(ids) = ids {
+                    let candidate = best[start] + min_score;
+                    if candidate > best[char_end] {
+                        best[char_end] = candidate;
+                        prev[char_end] = Some((start, ids));
+                    }
+                }
+            }
+        }
+        let mut parts = Vec::new();
+        let mut at = n;
+        while at > 0 {
+            let Some((start, ids)) = prev[at].take() else { return Vec::new(); };
+            parts.push(ids);
+            at = start;
+        }
+        parts.into_iter().rev().flatten().collect()
+    }
+
     fn encode_byte_bpe(&self, text: &str) -> Vec<i32> {
         let mut out = Vec::new();
-        for m in self.split_re.find_iter(text) {
-            let piece = m.as_str();
+        let mut remaining = text;
+        while !remaining.is_empty() {
+            let Some(m) = self.split_re.find(remaining) else { break };
+            let mut end = m.end();
+            // Emulate \s+(?!\S), unsupported by regex: leave the final
+            // whitespace character to be attached to the following word.
+            let matched = m.as_str();
+            if matched.chars().all(char::is_whitespace) && end < remaining.len()
+                && !matched.contains(['\r', '\n']) && matched.chars().count() > 1
+            {
+                end -= matched.chars().last().unwrap().len_utf8();
+            }
+            let piece = &remaining[m.start()..end];
+            remaining = &remaining[end..];
             let mut syms: Vec<String> = piece
                 .as_bytes()
                 .iter()
@@ -433,7 +603,7 @@ impl FreakyTokenizer {
         }
 
         match self.kind {
-            TokenizerKind::SentencePiece => {
+            TokenizerKind::SentencePiece | TokenizerKind::Unigram => {
                 if raw.starts_with("<0x") && raw.ends_with('>') && raw.len() == 6 {
                     if let Ok(b) = u8::from_str_radix(&raw[3..5], 16) {
                         return String::from_utf8_lossy(&[b]).into_owned();
@@ -456,43 +626,36 @@ impl FreakyTokenizer {
         }
     }
 
-    pub fn decode(&self, ids: &[i32]) -> String {
-        let mut bytes: Vec<u8> = Vec::with_capacity(ids.len() * 4);
-        for &id in ids {
-            if id < 0 || (id as usize) >= self.id_to_token.len() {
-                continue;
-            }
-            let raw = &self.id_to_token[id as usize];
-            if raw == "<think>" || raw == "</think>" {
-                bytes.extend_from_slice(raw.as_bytes());
-                continue;
-            }
-            if (raw.starts_with("<|") && raw.ends_with("|>")) || raw == "<s>" || raw == "</s>" {
-                continue;
-            }
-            match self.kind {
-                TokenizerKind::SentencePiece => {
-                    if raw.starts_with("<0x") && raw.ends_with('>') && raw.len() == 6 {
-                        if let Ok(b) = u8::from_str_radix(&raw[3..5], 16) {
-                            bytes.push(b);
-                            continue;
-                        }
-                    }
-                    bytes.extend_from_slice(raw.replace('\u{2581}', " ").as_bytes());
+    fn decode_token_bytes(&self, id: i32, _is_first: bool) -> Vec<u8> {
+        let Some(raw) = usize::try_from(id).ok().and_then(|i| self.id_to_token.get(i)) else { return Vec::new(); };
+        if raw == "<think>" || raw == "</think>" { return raw.as_bytes().to_vec(); }
+        if (raw.starts_with("<|") && raw.ends_with("|>")) || raw == "<s>" || raw == "</s>" { return Vec::new(); }
+        match self.kind {
+            TokenizerKind::SentencePiece | TokenizerKind::Unigram => {
+                if raw.starts_with("<0x") && raw.ends_with('>') && raw.len() == 6 {
+                    if let Ok(b) = u8::from_str_radix(&raw[3..5], 16) { return vec![b]; }
                 }
-                TokenizerKind::ByteLevelBpe => {
-                    for ch in raw.chars() {
-                        if let Some(&b) = self.char_to_byte.get(&ch) {
-                            bytes.push(b);
-                        } else {
-                            let mut buf = [0u8; 4];
-                            bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-                        }
-                    }
+                raw.replace('▁', " ").into_bytes()
+            }
+            TokenizerKind::ByteLevelBpe => {
+                let mut bytes = Vec::with_capacity(raw.len());
+                for ch in raw.chars() {
+                    if let Some(&b) = self.char_to_byte.get(&ch) { bytes.push(b); }
+                    else { let mut buf = [0; 4]; bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes()); }
                 }
+                bytes
             }
         }
-        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    pub fn decode_bytes(&self, ids: &[i32]) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(ids.len() * 4);
+        for &id in ids { bytes.extend(self.decode_token_bytes(id, bytes.is_empty())); }
+        bytes
+    }
+
+    pub fn decode(&self, ids: &[i32]) -> String {
+        String::from_utf8_lossy(&self.decode_bytes(ids)).into_owned()
     }
 
     /// Format multi-turn chat prompt accurately for Basil-1B, Nanbeige4.3-3B, or ChatML/Llama3 models
@@ -501,12 +664,10 @@ impl FreakyTokenizer {
         turns: &[ChatTurn],
         is_basil: bool,
         enable_thinking: bool,
-    ) -> (Vec<i32>, Vec<i32>) {
-        // Returns (prompt_tokens, extra_stop_tokens)
+    ) -> BuiltPrompt {
+        let mut prefilled_think = false;
         let im_start = self.token_id("<|im_start|>");
         let im_end = self.token_id("<|im_end|>");
-        let think_open = self.token_id("<think>");
-        let think_close = self.token_id("</think>");
         let eot_llama3 = self.token_id("<|eot_id|>");
 
         let mut stop_ids = Vec::new();
@@ -530,15 +691,9 @@ impl FreakyTokenizer {
             toks.push(ims);
             toks.extend(self.encode_plain("assistant\n"));
             if !enable_thinking {
-                let sep = self.encode_plain("\n\n");
-                if let (Some(to), Some(tc)) = (think_open, think_close) {
-                    toks.push(to);
-                    toks.extend(&sep);
-                    toks.push(tc);
-                    toks.extend(&sep);
-                }
+                toks.extend(self.encode("<think>\n\n</think>\n\n", false));
             }
-            return (toks, stop_ids);
+            return BuiltPrompt { tokens: toks, stop_ids, prefilled_think };
         }
 
         // ChatML (Nanbeige4.3-3B, Qwen2/2.5/3, SmolLM2)
@@ -552,15 +707,20 @@ impl FreakyTokenizer {
             }
             toks.push(ims);
             toks.extend(self.encode_plain("assistant\n"));
-            if !enable_thinking
-                && let (Some(to), Some(tc)) = (think_open, think_close)
-            {
-                toks.push(to);
-                toks.extend(self.encode_plain("\n\n"));
-                toks.push(tc);
-                toks.extend(self.encode_plain("\n\n"));
+            if !enable_thinking {
+                toks.extend(self.encode("<think>\n\n</think>\n\n", false));
             }
-            return (toks, stop_ids);
+            let generation = self.chat_template.rsplit_once("if add_generation_prompt").map(|(_, section)| section).unwrap_or(&self.chat_template);
+            let enabled_branch = if let Some((_, conditional)) = generation.split_once("enable_thinking is false") {
+                conditional.split_once("else").map(|(_, branch)| branch).unwrap_or("")
+            } else {
+                generation
+            };
+            if enable_thinking && (enabled_branch.contains("<think>\\n") || enabled_branch.contains("<think>\n")) {
+                toks.extend(self.encode("<think>\n", false));
+                prefilled_think = true;
+            }
+            return BuiltPrompt { tokens: toks, stop_ids, prefilled_think };
         }
 
         // Llama-3 header format
@@ -582,7 +742,7 @@ impl FreakyTokenizer {
             toks.extend(self.encode_plain("assistant"));
             toks.push(eh);
             toks.extend(self.encode_plain("\n\n"));
-            return (toks, stop_ids);
+            return BuiltPrompt { tokens: toks, stop_ids, prefilled_think };
         }
 
         // Generic fallback
@@ -591,6 +751,128 @@ impl FreakyTokenizer {
             s.push_str(&format!("{}: {}\n", t.role, t.content));
         }
         s.push_str("assistant: ");
-        (self.encode(&s, true), stop_ids)
+        BuiltPrompt { tokens: self.encode(&s, true), stop_ids, prefilled_think }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn byte_tokenizer(template: &str) -> FreakyTokenizer {
+        let (b2c, _) = build_gpt2_byte_tables();
+        let mut tokens: Vec<String> = b2c.iter().map(char::to_string).collect();
+        tokens.extend(["<|im_start|>", "<|im_end|>", "<think>", "</think>"].iter().map(|s| s.to_string()));
+        let json = serde_json::json!({"model":"gpt2", "bos_token_id":256, "eos_token_id":257, "pad_token_id":0,
+            "add_bos_token":false, "add_space_prefix":false, "chat_template":template,
+            "tokens":tokens, "scores":[], "token_types":[], "merges":[]});
+        FreakyTokenizer::from_gguf_json(&json.to_string()).unwrap()
+    }
+
+    #[test]
+    fn stream_decoder_waits_for_complete_utf8() {
+        let tok = byte_tokenizer("");
+        for sample in ["ğüşöçıİ", "你好世界", "🚀"] {
+            let mut decoder = StreamDecoder::default();
+            let mut output = String::new();
+            for &byte in sample.as_bytes() {
+                let delta = decoder.push(&tok, byte as i32);
+                assert!(!delta.contains('\u{fffd}'));
+                output.push_str(&delta);
+            }
+            output.push_str(&decoder.flush(&tok));
+            assert_eq!(output, sample);
+        }
+        let mut decoder = StreamDecoder::default();
+        assert_eq!(decoder.push(&tok, 0xf0), "");
+        assert_eq!(decoder.flush(&tok), "�");
+    }
+
+    #[test]
+    fn prompt_prefill_obeys_template_and_basil_protocol() {
+        let tok = byte_tokenizer("{% if enable_thinking %}{{ '<think>\\n' }}{% endif %}");
+        let on = tok.build_chat_prompt(&[], false, true);
+        assert!(on.prefilled_think);
+        assert!(tok.decode(&on.tokens).ends_with("assistant\n<think>\n"));
+        let off = tok.build_chat_prompt(&[], false, false);
+        assert!(!off.prefilled_think);
+        assert!(tok.decode(&off.tokens).ends_with("assistant\n<think>\n\n</think>\n\n"));
+        let no_prefill = byte_tokenizer("{% if add_generation_prompt %}{% if enable_thinking is false %}{{ '<think>\\n\\n</think>\\n\\n' }}{% else %}{{ '' }}{% endif %}{% endif %}");
+        assert!(!no_prefill.build_chat_prompt(&[], false, true).prefilled_think);
+        let on = tok.build_chat_prompt(&[], true, true);
+        assert!(!on.prefilled_think);
+        assert!(tok.decode(&on.tokens).ends_with("assistant\n"));
+        let off = tok.build_chat_prompt(&[], true, false);
+        assert!(!off.prefilled_think);
+        assert!(tok.decode(&off.tokens).ends_with("assistant\n<think>\n\n</think>\n\n"));
+    }
+
+    #[test]
+    fn hf_metaspace_and_unigram_vocab_are_detected() {
+        let path = std::env::temp_dir().join(format!("freaky-tokenizer-{}.json", std::process::id()));
+        std::fs::write(&path, r#"{"model":{"type":"Unigram","vocab":[["▁",0.0],["a",-1.0]]},"decoder":{"type":"Metaspace"}}"#).unwrap();
+        let tokenizer = FreakyTokenizer::from_hf_tokenizer_json(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(tokenizer.kind, TokenizerKind::Unigram);
+        assert_eq!(tokenizer.decode(&[0, 1]), " a");
+    }
+    fn hf_fixture(name: &str, json: serde_json::Value) -> FreakyTokenizer {
+        let path = std::env::temp_dir().join(format!("freaky-{}-{}.json", name, std::process::id()));
+        std::fs::write(&path, json.to_string()).unwrap();
+        let tok = FreakyTokenizer::from_hf_tokenizer_json(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        tok
+    }
+
+    #[test]
+    fn sequence_decoder_and_metaspace_pretokenizer_are_detected() {
+        let model = serde_json::json!({"type":"BPE", "vocab":{"▁a":0, "<0xF0>":1}});
+        let tok = hf_fixture("sequence", serde_json::json!({"model":model,
+            "decoder":{"type":"Sequence","decoders":[{"type":"Replace","pattern":{"String":"▁"},"content":" "},{"type":"ByteFallback"}]}}));
+        assert_eq!(tok.kind, TokenizerKind::SentencePiece);
+        assert_eq!(tok.decode(&[0]), " a");
+        let tok = hf_fixture("pretok", serde_json::json!({"model":{"type":"BPE","vocab":{"▁a":0}},
+            "pre_tokenizer":{"type":"Metaspace"}}));
+        assert_eq!(tok.kind, TokenizerKind::SentencePiece);
+    }
+
+    #[test]
+    fn unigram_chooses_highest_total_score_and_falls_back() {
+        let tok = hf_fixture("viterbi", serde_json::json!({"model":{"type":"Unigram", "unk_id":0,
+            "byte_fallback":true, "vocab":[["<unk>",-20.0],["a",-1.0],["bc",-1.0],
+            ["ab",-0.1],["c",-10.0],["<0xF0>",-20.0],["<0x9F>",-20.0],
+            ["<0x9A>",-20.0],["<0x80>",-20.0]]}}));
+        assert_eq!(tok.kind, TokenizerKind::Unigram);
+        assert_eq!(tok.encode_plain("abc"), vec![1, 2]);
+        assert_eq!(tok.decode(&tok.encode_plain("🚀")), "🚀");
+        assert_eq!(tok.encode_plain("z"), vec![0]);
+    }
+
+    #[test]
+    fn sentencepiece_stream_preserves_spaces_and_split_bytes() {
+        let tok = hf_fixture("stream", serde_json::json!({"model":{"type":"BPE",
+            "vocab":{"▁hello":0,"▁world":1,"<0xF0>":2,"<0x9F>":3,"<0x9A>":4,"<0x80>":5}},
+            "decoder":{"type":"Sequence","decoders":[{"type":"Replace","pattern":{"String":"▁"},"content":" "},{"type":"ByteFallback"}]}}));
+        let mut decoder = StreamDecoder::default();
+        let mut text = String::new();
+        for id in [0, 1, 2, 3, 4, 5] { text.push_str(&decoder.push(&tok, id)); }
+        text.push_str(&decoder.flush(&tok));
+        assert_eq!(text, " hello world🚀");
+        assert_eq!(text, tok.decode(&[0, 1, 2, 3, 4, 5]));
+        assert!(decoder.pending.is_empty());
+    }
+
+    #[test]
+    fn byte_level_with_strip_stays_bpe() {
+        let tok = hf_fixture(
+            "bpe-strip",
+            serde_json::json!({
+                "model": {"type": "BPE", "vocab": {"Ġhi": 0, "a": 1, "Ġ": 2}},
+                "decoder": {"type": "Sequence", "decoders": [{"type": "ByteLevel"}, {"type": "Strip", "content": " ", "start": 1, "stop": 0}]}
+            }),
+        );
+        assert_eq!(tok.kind, TokenizerKind::ByteLevelBpe);
+        assert_eq!(tok.decode(&[0]), " hi");
+    }
+
 }

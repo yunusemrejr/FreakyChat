@@ -49,6 +49,17 @@ FreakyArch parse_arch(const std::string& a, bool& norm_interleaved) {
     return FREAKY_ARCH_UNKNOWN;
 }
 
+inline void split_range(int total, int tid, int nthr, int& r0, int& r1) {
+    r0 = (total * tid) / nthr;
+    r1 = (total * (tid + 1)) / nthr;
+}
+
+inline void split_range_aligned(int total, int align, int tid, int nthr, int& r0, int& r1) {
+    const int nblk = (total + align - 1) / align;
+    r0 = std::min(total, ((nblk * tid) / nthr) * align);
+    r1 = std::min(total, ((nblk * (tid + 1)) / nthr) * align);
+}
+
 } // namespace
 
 // ============================================================================
@@ -122,6 +133,7 @@ void KvCache::accum_v(int layer, int pos, int kv_head, float weight, float* out_
 }
 
 int KvCache::compact(int sink_tokens, int keep_recent, int rope_dim, float rope_base, bool rope_norm) {
+    if (used > max_ctx) used = max_ctx;
     if (used <= sink_tokens + keep_recent || keep_recent <= 0) {
         return used;
     }
@@ -156,8 +168,42 @@ int KvCache::compact(int sink_tokens, int keep_recent, int rope_dim, float rope_
 }
 
 // ============================================================================
-// Transformer Engine Load & Forward Pass
+// Transformer Engine Load, RoPE Table & Scratch Preallocation
 // ============================================================================
+
+void TransformerEngine::build_rope_table(int ctx) {
+    const int half = rope_dim / 2;
+    rope_table_ctx = ctx;
+    rope_cos_table.resize(static_cast<size_t>(ctx) * static_cast<size_t>(half));
+    rope_sin_table.resize(static_cast<size_t>(ctx) * static_cast<size_t>(half));
+
+    std::vector<float> inv_freq(static_cast<size_t>(half));
+    for (int i = 0; i < half; ++i) {
+        inv_freq[i] = 1.0f / std::pow(rope_theta, static_cast<float>(2 * i) / static_cast<float>(rope_dim));
+    }
+    for (int pos = 0; pos < ctx; ++pos) {
+        const float fpos = static_cast<float>(pos);
+        float* c_row = rope_cos_table.data() + static_cast<size_t>(pos) * half;
+        float* s_row = rope_sin_table.data() + static_cast<size_t>(pos) * half;
+        for (int i = 0; i < half; ++i) {
+            float ang = fpos * inv_freq[i];
+            c_row[i] = std::cos(ang);
+            s_row[i] = std::sin(ang);
+        }
+    }
+}
+
+void TransformerEngine::apply_rope_at(float* vec, int heads, int pos) const {
+    if (pos >= 0 && pos < rope_table_ctx) {
+        const size_t half = static_cast<size_t>(rope_dim / 2);
+        apply_rope_cached(vec, heads, head_dim, rope_dim,
+                          rope_cos_table.data() + static_cast<size_t>(pos) * half,
+                          rope_sin_table.data() + static_cast<size_t>(pos) * half,
+                          rope_norm_interleaved);
+    } else {
+        apply_rope_single(vec, heads, head_dim, rope_dim, pos, rope_theta, rope_norm_interleaved);
+    }
+}
 
 bool TransformerEngine::load(const std::string& path, int n_ctx, FreakyKvQuant kv_quant, std::string& err) {
     if (!gguf.load(path, err)) return false;
@@ -182,7 +228,6 @@ bool TransformerEngine::load(const std::string& path, int n_ctx, FreakyKvQuant k
     rope_theta    = static_cast<float>(gguf.get_float(k("rope.freq_base"), 10000.0));
     int max_ctx_model = static_cast<int>(gguf.get_int(k("context_length"), 4096));
 
-    // Nanbeige4.3-3B looped transformer metadata!
     n_loops = static_cast<int>(gguf.get_int(k("num_loops"), 1));
     if (n_loops < 1) n_loops = 1;
     skip_loop_final_norm = gguf.get_bool(k("skip_loop_final_norm"), false);
@@ -242,6 +287,7 @@ bool TransformerEngine::load(const std::string& path, int n_ctx, FreakyKvQuant k
     int active_ctx = (n_ctx > 0) ? std::min(n_ctx, max_ctx_model) : std::min(8192, max_ctx_model);
     active_ctx = std::max(256, active_ctx);
     kv.allocate(n_logical_layers, active_ctx, n_kv_heads, head_dim, kv_quant);
+    build_rope_table(active_ctx);
     alloc_scratch();
 
     // Populate FreakyModelInfo
@@ -250,7 +296,6 @@ bool TransformerEngine::load(const std::string& path, int n_ctx, FreakyKvQuant k
     std::snprintf(info.arch_name, sizeof(info.arch_name), "%s", arch_str.c_str());
     std::string mname = gguf.get_str("general.name", arch_str);
     std::snprintf(info.model_name, sizeof(info.model_name), "%s", mname.c_str());
-    // Representative quant label from layer 0 ffn_gate
     std::snprintf(info.quant_label, sizeof(info.quant_label), "%s", ggml_type_name(layers[0].w_gate->type));
     info.vocab_size = vocab_size;
     info.hidden_size = hidden_size;
@@ -279,6 +324,8 @@ bool TransformerEngine::load(const std::string& path, int n_ctx, FreakyKvQuant k
 void TransformerEngine::alloc_scratch() {
     const int q_dim = n_heads * head_dim;
     const int kv_dim = n_kv_heads * head_dim;
+    const int n_thr = std::max(1, get_engine_threads());
+
     x_buf.resize(static_cast<size_t>(hidden_size));
     xb_buf.resize(static_cast<size_t>(hidden_size));
     q_buf.resize(static_cast<size_t>(q_dim));
@@ -288,10 +335,37 @@ void TransformerEngine::alloc_scratch() {
     gate_buf.resize(static_cast<size_t>(ffn_size));
     up_buf.resize(static_cast<size_t>(ffn_size));
     logits_buf.resize(static_cast<size_t>(vocab_size));
+    attn_scores_buf.resize(static_cast<size_t>(n_heads) * static_cast<size_t>(kv.max_ctx));
+
     act_q8_buf.resize(static_cast<size_t>(hidden_size / 32));
     attn_q8_buf.resize(static_cast<size_t>(q_dim / 32));
     ffn_q8_buf.resize(static_cast<size_t>(ffn_size / 32));
+
+    if (hidden_size % 256 == 0) act_q8k_buf.resize(static_cast<size_t>(hidden_size / 256));
+    if (q_dim % 256 == 0)       attn_q8k_buf.resize(static_cast<size_t>(q_dim / 256));
+    if (ffn_size % 256 == 0)    ffn_q8k_buf.resize(static_cast<size_t>(ffn_size / 256));
+
+    // Persistent prefill chunk buffers
+    pf_X.resize(static_cast<size_t>(PREFILL_CHUNK) * hidden_size);
+    pf_XB.resize(static_cast<size_t>(PREFILL_CHUNK) * hidden_size);
+    pf_Q.resize(static_cast<size_t>(PREFILL_CHUNK) * q_dim);
+    pf_K.resize(static_cast<size_t>(PREFILL_CHUNK) * kv_dim);
+    pf_V.resize(static_cast<size_t>(PREFILL_CHUNK) * kv_dim);
+    pf_AO.resize(static_cast<size_t>(PREFILL_CHUNK) * q_dim);
+    pf_G.resize(static_cast<size_t>(PREFILL_CHUNK) * ffn_size);
+    pf_U.resize(static_cast<size_t>(PREFILL_CHUNK) * ffn_size);
+    pf_XB_q8.resize(static_cast<size_t>(PREFILL_CHUNK) * (hidden_size / 32));
+    pf_AO_q8.resize(static_cast<size_t>(PREFILL_CHUNK) * (q_dim / 32));
+    pf_G_q8.resize(static_cast<size_t>(PREFILL_CHUNK) * (ffn_size / 32));
+    if (hidden_size % 256 == 0) pf_XB_q8k.resize(static_cast<size_t>(PREFILL_CHUNK) * (hidden_size / 256));
+    if (q_dim % 256 == 0)       pf_AO_q8k.resize(static_cast<size_t>(PREFILL_CHUNK) * (q_dim / 256));
+    if (ffn_size % 256 == 0)    pf_G_q8k.resize(static_cast<size_t>(PREFILL_CHUNK) * (ffn_size / 256));
+    pf_attn_scores.resize(static_cast<size_t>(n_thr) * static_cast<size_t>(kv.max_ctx));
 }
+
+// ============================================================================
+// Single-Token Decode: ONE Persistent OpenMP Parallel Region Across All Layers
+// ============================================================================
 
 void TransformerEngine::forward_token(int32_t token_id, int pos, bool compute_logits, int* loop_phase_out) {
     if (token_id < 0 || token_id >= vocab_size) token_id = 0;
@@ -306,300 +380,712 @@ void TransformerEngine::forward_token(int32_t token_id, int pos, bool compute_lo
     const int kv_mul = n_heads / n_kv_heads;
     const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(head_dim));
     const int n_threads = get_engine_threads();
+    const int seq_len = pos + 1;
 
-    // 2. Looped Transformer execution (Nanbeige4.3-3B runs 2 loops of 22 physical layers = 44 logical KV slots!)
-    for (int loop_idx = 0; loop_idx < n_loops; ++loop_idx) {
-        if (loop_phase_out) *loop_phase_out = loop_idx;
+    if (attn_scores_buf.size() < static_cast<size_t>(n_heads) * static_cast<size_t>(seq_len)) {
+        attn_scores_buf.resize(static_cast<size_t>(n_heads) * static_cast<size_t>(std::max(kv.max_ctx, seq_len)));
+    }
+    const size_t score_stride = attn_scores_buf.size() / static_cast<size_t>(n_heads);
 
-        for (int i = 0; i < n_phys_layers; ++i) {
-            const int logical_l = loop_idx * n_phys_layers + i;
-            const auto& L = layers[i];
+    const bool h_div256 = (hidden_size % 256 == 0);
+    const bool q_div256 = (q_dim % 256 == 0);
+    const bool f_div256 = (ffn_size % 256 == 0);
 
-            // Pre-attention RMSNorm + single online Q8 activation quantization reused by Q, K, V!
-            rms_norm(xb_buf.data(), x_buf.data(), L.attn_norm.data(), hidden_size, rms_eps);
-            quantize_act_q8(xb_buf.data(), act_q8_buf.data(), hidden_size);
-
-            matvec(L.wq->data, L.wq->type, xb_buf.data(), act_q8_buf.data(), L.bq.empty() ? nullptr : L.bq.data(), q_buf.data(), q_dim, hidden_size);
-            matvec(L.wk->data, L.wk->type, xb_buf.data(), act_q8_buf.data(), L.bk.empty() ? nullptr : L.bk.data(), k_buf.data(), kv_dim, hidden_size);
-            matvec(L.wv->data, L.wv->type, xb_buf.data(), act_q8_buf.data(), L.bv.empty() ? nullptr : L.bv.data(), v_buf.data(), kv_dim, hidden_size);
-
-            // Optional per-head Q/K RMSNorm (Qwen3)
-            if (!L.q_norm.empty()) {
-                for (int h = 0; h < n_heads; ++h) {
-                    rms_norm(q_buf.data() + h * head_dim, q_buf.data() + h * head_dim, L.q_norm.data(), head_dim, rms_eps);
-                }
-            }
-            if (!L.k_norm.empty()) {
-                for (int h = 0; h < n_kv_heads; ++h) {
-                    rms_norm(k_buf.data() + h * head_dim, k_buf.data() + h * head_dim, L.k_norm.data(), head_dim, rms_eps);
-                }
-            }
-
-            // Apply RoPE
-            apply_rope_single(q_buf.data(), n_heads, head_dim, rope_dim, pos, rope_theta, rope_norm_interleaved);
-            apply_rope_single(k_buf.data(), n_kv_heads, head_dim, rope_dim, pos, rope_theta, rope_norm_interleaved);
-
-            // Store into quantized KV cache at logical layer slot
-            kv.store(logical_l, pos, k_buf.data(), v_buf.data());
-
-            // Multi-head GQA causal attention across [0 .. pos]
-            const int seq_len = pos + 1;
+    // 2. Persistent OpenMP parallel region across all n_loops * n_phys_layers + lm_head
 #if defined(_OPENMP)
-            #pragma omp parallel for schedule(static) num_threads(n_threads)
+    #pragma omp parallel num_threads(n_threads)
 #endif
-            for (int h = 0; h < n_heads; ++h) {
-                const int kvh = h / kv_mul;
-                const float* qh = q_buf.data() + static_cast<size_t>(h) * head_dim;
-                float* oh = attn_out_buf.data() + static_cast<size_t>(h) * head_dim;
-                std::memset(oh, 0, static_cast<size_t>(head_dim) * sizeof(float));
+    {
+#if defined(_OPENMP)
+        const int tid  = omp_get_thread_num();
+        const int nthr = omp_get_num_threads();
+#else
+        const int tid  = 0;
+        const int nthr = 1;
+#endif
+        int q0, q1, k0, k1, v0, v1, h0, h1, hr0, hr1, fr0, fr1;
+        split_range_aligned(q_dim, 2, tid, nthr, q0, q1);
+        split_range_aligned(kv_dim, 2, tid, nthr, k0, k1);
+        split_range_aligned(kv_dim, 2, tid, nthr, v0, v1);
+        split_range(n_heads, tid, nthr, h0, h1);
+        split_range_aligned(hidden_size, 4, tid, nthr, hr0, hr1);
+        // Align FFN gate+up split to 256-elem (or 32-elem) blocks so each thread quantizes its own slice!
+        split_range_aligned(ffn_size, f_div256 ? 256 : 32, tid, nthr, fr0, fr1);
 
-                // Online FlashAttention-style single-pass streaming softmax (zero extra O(seq) allocation!)
-                float max_score = -1e30f;
-                float sum_exp = 0.0f;
-                for (int t = 0; t < seq_len; ++t) {
-                    float s = kv.dot_k(logical_l, t, kvh, qh) * inv_sqrt_d;
-                    if (s > max_score) {
-                        float corr = std::exp(max_score - s);
-                        for (int d = 0; d < head_dim; ++d) oh[d] *= corr;
-                        sum_exp *= corr;
-                        max_score = s;
-                    }
-                    float w = std::exp(s - max_score);
-                    sum_exp += w;
-                    kv.accum_v(logical_l, t, kvh, w, oh);
+        for (int loop_idx = 0; loop_idx < n_loops; ++loop_idx) {
+            if (loop_phase_out && tid == 0) *loop_phase_out = loop_idx;
+
+            for (int i = 0; i < n_phys_layers; ++i) {
+                const int logical_l = loop_idx * n_phys_layers + i;
+                const auto& L = layers[i];
+
+                const bool qkv_k = h_div256 && (ggml_is_k_quant(L.wq->type) || ggml_is_k_quant(L.wk->type) || ggml_is_k_quant(L.wv->type));
+                const bool qkv_q = ggml_is_non_k_quant(L.wq->type) || ggml_is_non_k_quant(L.wk->type) || ggml_is_non_k_quant(L.wv->type) ||
+                                   (!h_div256 && (ggml_is_k_quant(L.wq->type) || ggml_is_k_quant(L.wk->type) || ggml_is_k_quant(L.wv->type)));
+
+                // Pre-attention RMSNorm + single activation quantization
+#if defined(_OPENMP)
+                #pragma omp single
+#endif
+                {
+                    rms_norm(xb_buf.data(), x_buf.data(), L.attn_norm.data(), hidden_size, rms_eps);
+                    if (qkv_k) quantize_act_q8_k(xb_buf.data(), act_q8k_buf.data(), hidden_size);
+                    if (qkv_q) quantize_act_q8(xb_buf.data(), act_q8_buf.data(), hidden_size);
                 }
-                const float inv_sum = 1.0f / (sum_exp > 0.0f ? sum_exp : 1.0f);
-                for (int d = 0; d < head_dim; ++d) oh[d] *= inv_sum;
+
+                const BlockQ8Act* xq8  = qkv_q ? act_q8_buf.data()  : nullptr;
+                const BlockQ8_K*  xq8k = qkv_k ? act_q8k_buf.data() : nullptr;
+
+                // Fused Q + K + V projection (ZERO barrier between Q, K, and V!)
+                matvec_rows_range(L.wq->data, L.wq->type, xb_buf.data(), xq8, xq8k,
+                                  L.bq.empty() ? nullptr : L.bq.data(), q_buf.data(), q0, q1, hidden_size);
+                matvec_rows_range(L.wk->data, L.wk->type, xb_buf.data(), xq8, xq8k,
+                                  L.bk.empty() ? nullptr : L.bk.data(), k_buf.data(), k0, k1, hidden_size);
+                matvec_rows_range(L.wv->data, L.wv->type, xb_buf.data(), xq8, xq8k,
+                                  L.bv.empty() ? nullptr : L.bv.data(), v_buf.data(), v0, v1, hidden_size);
+
+#if defined(_OPENMP)
+                #pragma omp barrier
+#endif
+                // K-norm + cached RoPE + KV store (tiny kv_dim, single thread)
+#if defined(_OPENMP)
+                #pragma omp single
+#endif
+                {
+                    if (!L.k_norm.empty()) {
+                        for (int h = 0; h < n_kv_heads; ++h) {
+                            rms_norm(k_buf.data() + static_cast<size_t>(h) * head_dim,
+                                     k_buf.data() + static_cast<size_t>(h) * head_dim,
+                                     L.k_norm.data(), head_dim, rms_eps);
+                        }
+                    }
+                    apply_rope_at(k_buf.data(), n_kv_heads, pos);
+                    kv.store(logical_l, pos, k_buf.data(), v_buf.data());
+                }
+
+                // Parallel Q-norm + cached RoPE + 2-pass fast-exp GQA attention across heads
+                for (int h = h0; h < h1; ++h) {
+                    const int kvh = h / kv_mul;
+                    float* qh = q_buf.data() + static_cast<size_t>(h) * head_dim;
+                    float* oh = attn_out_buf.data() + static_cast<size_t>(h) * head_dim;
+                    if (!L.q_norm.empty()) {
+                        rms_norm(qh, qh, L.q_norm.data(), head_dim, rms_eps);
+                    }
+                    apply_rope_at(qh, 1, pos);
+
+                    float* scores = attn_scores_buf.data() + static_cast<size_t>(h) * score_stride;
+                    for (int t = 0; t < seq_len; ++t) {
+                        scores[t] = kv.dot_k(logical_l, t, kvh, qh) * inv_sqrt_d;
+                    }
+                    softmax_inplace(scores, seq_len);
+
+                    std::memset(oh, 0, static_cast<size_t>(head_dim) * sizeof(float));
+                    for (int t = 0; t < seq_len; ++t) {
+                        const float w = scores[t];
+                        if (w > 1e-9f) kv.accum_v(logical_l, t, kvh, w, oh);
+                    }
+                }
+
+#if defined(_OPENMP)
+                #pragma omp barrier
+#endif
+                // Quantize attn_out_buf in parallel by block
+                const bool wo_k = q_div256 && ggml_is_k_quant(L.wo->type);
+                const bool wo_q = ggml_is_non_k_quant(L.wo->type) || (!q_div256 && ggml_is_k_quant(L.wo->type));
+                if (wo_k) {
+                    int b0, b1;
+                    split_range(q_dim / 256, tid, nthr, b0, b1);
+                    if (b0 < b1) {
+                        quantize_act_q8_k(attn_out_buf.data() + static_cast<size_t>(b0) * 256,
+                                          attn_q8k_buf.data() + b0, (b1 - b0) * 256);
+                    }
+                }
+                if (wo_q) {
+                    int b0, b1;
+                    split_range(q_dim / 32, tid, nthr, b0, b1);
+                    if (b0 < b1) {
+                        quantize_act_q8(attn_out_buf.data() + static_cast<size_t>(b0) * 32,
+                                        attn_q8_buf.data() + b0, (b1 - b0) * 32);
+                    }
+                }
+                if (wo_k || wo_q) {
+#if defined(_OPENMP)
+                    #pragma omp barrier
+#endif
+                }
+
+                // Output projection + fused residual add
+                matvec_rows_range(L.wo->data, L.wo->type, attn_out_buf.data(),
+                                  wo_q ? attn_q8_buf.data() : nullptr,
+                                  wo_k ? attn_q8k_buf.data() : nullptr,
+                                  nullptr, xb_buf.data(), hr0, hr1, q_dim);
+                for (int d = hr0; d < hr1; ++d) x_buf[d] += xb_buf[d];
+
+#if defined(_OPENMP)
+                #pragma omp barrier
+#endif
+                // Pre-FFN RMSNorm + quantize
+                const bool gu_k = h_div256 && (ggml_is_k_quant(L.w_gate->type) || ggml_is_k_quant(L.w_up->type));
+                const bool gu_q = ggml_is_non_k_quant(L.w_gate->type) || ggml_is_non_k_quant(L.w_up->type) ||
+                                  (!h_div256 && (ggml_is_k_quant(L.w_gate->type) || ggml_is_k_quant(L.w_up->type)));
+#if defined(_OPENMP)
+                #pragma omp single
+#endif
+                {
+                    rms_norm(xb_buf.data(), x_buf.data(), L.ffn_norm.data(), hidden_size, rms_eps);
+                    if (gu_k) quantize_act_q8_k(xb_buf.data(), act_q8k_buf.data(), hidden_size);
+                    if (gu_q) quantize_act_q8(xb_buf.data(), act_q8_buf.data(), hidden_size);
+                }
+
+                // Fused Gate + Up + SiLU*Up + immediate in-L1 quantization of gate_buf slice!
+                matvec_gate_up_silu_range(L.w_gate->data, L.w_gate->type,
+                                          L.w_up->data, L.w_up->type,
+                                          xb_buf.data(),
+                                          gu_q ? act_q8_buf.data() : nullptr,
+                                          gu_k ? act_q8k_buf.data() : nullptr,
+                                          gate_buf.data(), fr0, fr1, hidden_size);
+
+                const bool dn_k = f_div256 && ggml_is_k_quant(L.w_down->type);
+                const bool dn_q = ggml_is_non_k_quant(L.w_down->type) || (!f_div256 && ggml_is_k_quant(L.w_down->type));
+                if (fr0 < fr1) {
+                    if (dn_k) {
+                        quantize_act_q8_k(gate_buf.data() + fr0, ffn_q8k_buf.data() + (fr0 / 256), fr1 - fr0);
+                    }
+                    if (dn_q) {
+                        quantize_act_q8(gate_buf.data() + fr0, ffn_q8_buf.data() + (fr0 / 32), fr1 - fr0);
+                    }
+                }
+
+#if defined(_OPENMP)
+                #pragma omp barrier
+#endif
+                // Down projection + fused residual add
+                matvec_rows_range(L.w_down->data, L.w_down->type, gate_buf.data(),
+                                  dn_q ? ffn_q8_buf.data() : nullptr,
+                                  dn_k ? ffn_q8k_buf.data() : nullptr,
+                                  nullptr, xb_buf.data(), hr0, hr1, ffn_size);
+                for (int d = hr0; d < hr1; ++d) x_buf[d] += xb_buf[d];
+
+#if defined(_OPENMP)
+                #pragma omp barrier
+#endif
             }
 
-            // Output projection + residual
-            quantize_act_q8(attn_out_buf.data(), attn_q8_buf.data(), q_dim);
-            matvec(L.wo->data, L.wo->type, attn_out_buf.data(), attn_q8_buf.data(), nullptr, xb_buf.data(), hidden_size, q_dim);
-            for (int d = 0; d < hidden_size; ++d) x_buf[d] += xb_buf[d];
-
-            // Pre-FFN RMSNorm + fused activation reuse for Gate & Up
-            rms_norm(xb_buf.data(), x_buf.data(), L.ffn_norm.data(), hidden_size, rms_eps);
-            quantize_act_q8(xb_buf.data(), act_q8_buf.data(), hidden_size);
-
-            matvec(L.w_gate->data, L.w_gate->type, xb_buf.data(), act_q8_buf.data(), nullptr, gate_buf.data(), ffn_size, hidden_size);
-            matvec(L.w_up->data,   L.w_up->type,   xb_buf.data(), act_q8_buf.data(), nullptr, up_buf.data(),   ffn_size, hidden_size);
-            silu_mul(gate_buf.data(), up_buf.data(), ffn_size);
-
-            quantize_act_q8(gate_buf.data(), ffn_q8_buf.data(), ffn_size);
-            matvec(L.w_down->data, L.w_down->type, gate_buf.data(), ffn_q8_buf.data(), nullptr, xb_buf.data(), hidden_size, ffn_size);
-            for (int d = 0; d < hidden_size; ++d) x_buf[d] += xb_buf[d];
+            // Between loops: apply output_norm if !skip_loop_final_norm (exact Nanbeige4.3-3B spec!)
+            if (n_loops > 1 && (loop_idx + 1) < n_loops && !skip_loop_final_norm) {
+#if defined(_OPENMP)
+                #pragma omp single
+#endif
+                {
+                    rms_norm(xb_buf.data(), x_buf.data(), output_norm.data(), hidden_size, rms_eps);
+                    std::memcpy(x_buf.data(), xb_buf.data(), static_cast<size_t>(hidden_size) * sizeof(float));
+                }
+            }
         }
 
-        // Between loops: apply output_norm if !skip_loop_final_norm (exact Nanbeige4.3-3B spec!)
-        if (n_loops > 1 && (loop_idx + 1) < n_loops && !skip_loop_final_norm) {
-            rms_norm(xb_buf.data(), x_buf.data(), output_norm.data(), hidden_size, rms_eps);
-            std::memcpy(x_buf.data(), xb_buf.data(), static_cast<size_t>(hidden_size) * sizeof(float));
+        // Final output_norm + lm_head inside the SAME parallel region!
+        if (compute_logits) {
+            const bool lm_k = h_div256 && ggml_is_k_quant(lm_head->type);
+            const bool lm_q = ggml_is_non_k_quant(lm_head->type) || (!h_div256 && ggml_is_k_quant(lm_head->type));
+#if defined(_OPENMP)
+            #pragma omp single
+#endif
+            {
+                rms_norm(xb_buf.data(), x_buf.data(), output_norm.data(), hidden_size, rms_eps);
+                if (lm_k) quantize_act_q8_k(xb_buf.data(), act_q8k_buf.data(), hidden_size);
+                if (lm_q) quantize_act_q8(xb_buf.data(), act_q8_buf.data(), hidden_size);
+            }
+            int vr0, vr1;
+            split_range_aligned(vocab_size, 2, tid, nthr, vr0, vr1);
+            matvec_rows_range(lm_head->data, lm_head->type, xb_buf.data(),
+                              lm_q ? act_q8_buf.data() : nullptr,
+                              lm_k ? act_q8k_buf.data() : nullptr,
+                              nullptr, logits_buf.data(), vr0, vr1, hidden_size);
         }
     }
 
     kv.used = std::max(kv.used, pos + 1);
-
-    if (compute_logits) {
-        rms_norm(xb_buf.data(), x_buf.data(), output_norm.data(), hidden_size, rms_eps);
-        quantize_act_q8(xb_buf.data(), act_q8_buf.data(), hidden_size);
-        matvec(lm_head->data, lm_head->type, xb_buf.data(), act_q8_buf.data(), nullptr, logits_buf.data(), vocab_size, hidden_size);
-    }
 }
 
+// ============================================================================
+// Batched Prefill: Single Persistent OpenMP Region Per Chunk + Pre-Quantized X
+// ============================================================================
+
 void TransformerEngine::prefill_batch(const int32_t* tokens, int n_tokens, int start_pos, bool compute_last_logits) {
+    prefill_batch_impl(tokens, n_tokens, start_pos, compute_last_logits, nullptr);
+}
+
+void TransformerEngine::prefill_batch_all_logits(const int32_t* tokens, int n_tokens, int start_pos, float* out_logits) {
+    prefill_batch_impl(tokens, n_tokens, start_pos, false, out_logits);
+}
+
+void TransformerEngine::prefill_batch_impl(
+    const int32_t* tokens,
+    int n_tokens,
+    int start_pos,
+    bool compute_last_logits,
+    float* out_all_logits
+) {
     if (n_tokens <= 0) return;
     if (n_tokens == 1) {
-        forward_token(tokens[0], start_pos, compute_last_logits);
+        forward_token(tokens[0], start_pos, compute_last_logits || (out_all_logits != nullptr));
+        if (out_all_logits) {
+            std::memcpy(out_all_logits, logits_buf.data(), static_cast<size_t>(vocab_size) * sizeof(float));
+        }
         return;
     }
 
-    // Process in cache-friendly chunks of 32 tokens so weights stay hot in L2/L3 during matmul_batch!
-    constexpr int CHUNK = 32;
     const int q_dim = n_heads * head_dim;
     const int kv_dim = n_kv_heads * head_dim;
     const int kv_mul = n_heads / n_kv_heads;
     const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(head_dim));
     const int n_threads = get_engine_threads();
 
-    std::vector<float> X(static_cast<size_t>(CHUNK) * hidden_size);
-    std::vector<float> XB(static_cast<size_t>(CHUNK) * hidden_size);
-    std::vector<float> Q(static_cast<size_t>(CHUNK) * q_dim);
-    std::vector<float> K(static_cast<size_t>(CHUNK) * kv_dim);
-    std::vector<float> V(static_cast<size_t>(CHUNK) * kv_dim);
-    std::vector<float> AO(static_cast<size_t>(CHUNK) * q_dim);
-    std::vector<float> G(static_cast<size_t>(CHUNK) * ffn_size);
-    std::vector<float> U(static_cast<size_t>(CHUNK) * ffn_size);
+    const bool h_div256 = (hidden_size % 256 == 0);
+    const bool q_div256 = (q_dim % 256 == 0);
+    const bool f_div256 = (ffn_size % 256 == 0);
+    const int nb_h32 = hidden_size / 32, nb_h256 = hidden_size / 256;
+    const int nb_q32 = q_dim / 32,       nb_q256 = q_dim / 256;
+    const int nb_f32 = ffn_size / 32,    nb_f256 = ffn_size / 256;
 
-    for (int off = 0; off < n_tokens; off += CHUNK) {
-        const int B = std::min(CHUNK, n_tokens - off);
+    const size_t max_score_len = static_cast<size_t>(std::max(kv.max_ctx, start_pos + n_tokens));
+    if (pf_attn_scores.size() < static_cast<size_t>(n_threads) * max_score_len) {
+        pf_attn_scores.resize(static_cast<size_t>(n_threads) * max_score_len);
+    }
+
+    const size_t emb_stride = ggml_row_bytes(tok_embd->type, static_cast<size_t>(hidden_size));
+
+    for (int off = 0; off < n_tokens; off += PREFILL_CHUNK) {
+        const int B = std::min(PREFILL_CHUNK, n_tokens - off);
         const int base_pos = start_pos + off;
         const bool is_last_chunk = (off + B == n_tokens);
 
-        const size_t emb_stride = ggml_row_bytes(tok_embd->type, static_cast<size_t>(hidden_size));
-        for (int b = 0; b < B; ++b) {
-            int32_t tid = tokens[off + b];
-            if (tid < 0 || tid >= vocab_size) tid = 0;
-            const auto* emb_ptr = static_cast<const uint8_t*>(tok_embd->data) + static_cast<size_t>(tid) * emb_stride;
-            dequantize_row(emb_ptr, tok_embd->type, X.data() + static_cast<size_t>(b) * hidden_size, hidden_size);
-        }
-
-        for (int loop_idx = 0; loop_idx < n_loops; ++loop_idx) {
-            for (int i = 0; i < n_phys_layers; ++i) {
-                const int logical_l = loop_idx * n_phys_layers + i;
-                const auto& L = layers[i];
-
-                for (int b = 0; b < B; ++b) {
-                    rms_norm(XB.data() + static_cast<size_t>(b) * hidden_size,
-                             X.data() + static_cast<size_t>(b) * hidden_size,
-                             L.attn_norm.data(), hidden_size, rms_eps);
-                }
-
-                matmul_batch(L.wq->data, L.wq->type, XB.data(), L.bq.empty() ? nullptr : L.bq.data(), Q.data(), B, q_dim, hidden_size);
-                matmul_batch(L.wk->data, L.wk->type, XB.data(), L.bk.empty() ? nullptr : L.bk.data(), K.data(), B, kv_dim, hidden_size);
-                matmul_batch(L.wv->data, L.wv->type, XB.data(), L.bv.empty() ? nullptr : L.bv.data(), V.data(), B, kv_dim, hidden_size);
-
-                for (int b = 0; b < B; ++b) {
-                    float* qb = Q.data() + static_cast<size_t>(b) * q_dim;
-                    float* kb = K.data() + static_cast<size_t>(b) * kv_dim;
-                    float* vb = V.data() + static_cast<size_t>(b) * kv_dim;
-                    if (!L.q_norm.empty()) {
-                        for (int h = 0; h < n_heads; ++h)
-                            rms_norm(qb + h * head_dim, qb + h * head_dim, L.q_norm.data(), head_dim, rms_eps);
-                    }
-                    if (!L.k_norm.empty()) {
-                        for (int h = 0; h < n_kv_heads; ++h)
-                            rms_norm(kb + h * head_dim, kb + h * head_dim, L.k_norm.data(), head_dim, rms_eps);
-                    }
-                    apply_rope_single(qb, n_heads, head_dim, rope_dim, base_pos + b, rope_theta, rope_norm_interleaved);
-                    apply_rope_single(kb, n_kv_heads, head_dim, rope_dim, base_pos + b, rope_theta, rope_norm_interleaved);
-                    kv.store(logical_l, base_pos + b, kb, vb);
-                }
-
-                // Causal GQA attention over [0 .. base_pos + b]
 #if defined(_OPENMP)
-                #pragma omp parallel for collapse(2) schedule(static) num_threads(n_threads)
+        #pragma omp parallel num_threads(n_threads)
 #endif
-                for (int b = 0; b < B; ++b) {
-                    for (int h = 0; h < n_heads; ++h) {
+        {
+#if defined(_OPENMP)
+            const int tid  = omp_get_thread_num();
+            const int nthr = omp_get_num_threads();
+#else
+            const int tid  = 0;
+            const int nthr = 1;
+#endif
+            int b0, b1, q0, q1, k0, k1, v0, v1, hr0, hr1, fr0, fr1;
+            split_range(B, tid, nthr, b0, b1);
+            split_range(q_dim, tid, nthr, q0, q1);
+            split_range(kv_dim, tid, nthr, k0, k1);
+            split_range(kv_dim, tid, nthr, v0, v1);
+            split_range(hidden_size, tid, nthr, hr0, hr1);
+            split_range(ffn_size, tid, nthr, fr0, fr1);
+
+            float* my_scores = pf_attn_scores.data() + static_cast<size_t>(tid) * max_score_len;
+
+            // Parallel embedding dequantize
+            for (int b = b0; b < b1; ++b) {
+                int32_t tid_tok = tokens[off + b];
+                if (tid_tok < 0 || tid_tok >= vocab_size) tid_tok = 0;
+                const auto* emb_ptr = static_cast<const uint8_t*>(tok_embd->data) + static_cast<size_t>(tid_tok) * emb_stride;
+                dequantize_row(emb_ptr, tok_embd->type, pf_X.data() + static_cast<size_t>(b) * hidden_size, hidden_size);
+            }
+#if defined(_OPENMP)
+            #pragma omp barrier
+#endif
+
+            for (int loop_idx = 0; loop_idx < n_loops; ++loop_idx) {
+                for (int i = 0; i < n_phys_layers; ++i) {
+                    const int logical_l = loop_idx * n_phys_layers + i;
+                    const auto& L = layers[i];
+
+                    const bool qkv_k = h_div256 && (ggml_is_k_quant(L.wq->type) || ggml_is_k_quant(L.wk->type) || ggml_is_k_quant(L.wv->type));
+                    const bool qkv_q = ggml_is_non_k_quant(L.wq->type) || ggml_is_non_k_quant(L.wk->type) || ggml_is_non_k_quant(L.wv->type) ||
+                                       (!h_div256 && (ggml_is_k_quant(L.wq->type) || ggml_is_k_quant(L.wk->type) || ggml_is_k_quant(L.wv->type)));
+
+                    // Parallel attn_norm + pre-quantize XB ONCE for Q+K+V
+                    for (int b = b0; b < b1; ++b) {
+                        float* xbb = pf_XB.data() + static_cast<size_t>(b) * hidden_size;
+                        rms_norm(xbb, pf_X.data() + static_cast<size_t>(b) * hidden_size, L.attn_norm.data(), hidden_size, rms_eps);
+                        if (qkv_k) quantize_act_q8_k(xbb, pf_XB_q8k.data() + static_cast<size_t>(b) * nb_h256, hidden_size);
+                        if (qkv_q) quantize_act_q8(xbb, pf_XB_q8.data() + static_cast<size_t>(b) * nb_h32, hidden_size);
+                    }
+#if defined(_OPENMP)
+                    #pragma omp barrier
+#endif
+
+                    const BlockQ8Act* xq8  = qkv_q ? pf_XB_q8.data()  : nullptr;
+                    const BlockQ8_K*  xq8k = qkv_k ? pf_XB_q8k.data() : nullptr;
+
+                    // Fused Q+K+V batched matmul (no barrier between Q, K, V)
+                    matmul_batch_rows_range(L.wq->data, L.wq->type, pf_XB.data(), xq8, xq8k,
+                                            L.bq.empty() ? nullptr : L.bq.data(), pf_Q.data(), B, q_dim, hidden_size, q0, q1);
+                    matmul_batch_rows_range(L.wk->data, L.wk->type, pf_XB.data(), xq8, xq8k,
+                                            L.bk.empty() ? nullptr : L.bk.data(), pf_K.data(), B, kv_dim, hidden_size, k0, k1);
+                    matmul_batch_rows_range(L.wv->data, L.wv->type, pf_XB.data(), xq8, xq8k,
+                                            L.bv.empty() ? nullptr : L.bv.data(), pf_V.data(), B, kv_dim, hidden_size, v0, v1);
+#if defined(_OPENMP)
+                    #pragma omp barrier
+#endif
+
+                    // Parallel Q/K norm + cached RoPE + KV store across tokens
+                    for (int b = b0; b < b1; ++b) {
+                        float* qb = pf_Q.data() + static_cast<size_t>(b) * q_dim;
+                        float* kb = pf_K.data() + static_cast<size_t>(b) * kv_dim;
+                        float* vb = pf_V.data() + static_cast<size_t>(b) * kv_dim;
+                        if (!L.q_norm.empty()) {
+                            for (int h = 0; h < n_heads; ++h)
+                                rms_norm(qb + h * head_dim, qb + h * head_dim, L.q_norm.data(), head_dim, rms_eps);
+                        }
+                        if (!L.k_norm.empty()) {
+                            for (int h = 0; h < n_kv_heads; ++h)
+                                rms_norm(kb + h * head_dim, kb + h * head_dim, L.k_norm.data(), head_dim, rms_eps);
+                        }
+                        apply_rope_at(qb, n_heads, base_pos + b);
+                        apply_rope_at(kb, n_kv_heads, base_pos + b);
+                        kv.store(logical_l, base_pos + b, kb, vb);
+                    }
+#if defined(_OPENMP)
+                    #pragma omp barrier
+#endif
+
+                    // Parallel 2-pass fast-exp causal GQA attention across (b, h)
+                    const int total_bh = B * n_heads;
+                    int bh0, bh1;
+                    split_range(total_bh, tid, nthr, bh0, bh1);
+                    for (int bh = bh0; bh < bh1; ++bh) {
+                        const int b = bh / n_heads;
+                        const int h = bh % n_heads;
                         const int kvh = h / kv_mul;
                         const int seq_len = base_pos + b + 1;
-                        const float* qh = Q.data() + static_cast<size_t>(b) * q_dim + static_cast<size_t>(h) * head_dim;
-                        float* oh = AO.data() + static_cast<size_t>(b) * q_dim + static_cast<size_t>(h) * head_dim;
-                        std::memset(oh, 0, static_cast<size_t>(head_dim) * sizeof(float));
+                        const float* qh = pf_Q.data() + static_cast<size_t>(b) * q_dim + static_cast<size_t>(h) * head_dim;
+                        float* oh = pf_AO.data() + static_cast<size_t>(b) * q_dim + static_cast<size_t>(h) * head_dim;
 
-                        float max_score = -1e30f;
-                        float sum_exp = 0.0f;
                         for (int t = 0; t < seq_len; ++t) {
-                            float s = kv.dot_k(logical_l, t, kvh, qh) * inv_sqrt_d;
-                            if (s > max_score) {
-                                float corr = std::exp(max_score - s);
-                                for (int d = 0; d < head_dim; ++d) oh[d] *= corr;
-                                sum_exp *= corr;
-                                max_score = s;
-                            }
-                            float w = std::exp(s - max_score);
-                            sum_exp += w;
-                            kv.accum_v(logical_l, t, kvh, w, oh);
+                            my_scores[t] = kv.dot_k(logical_l, t, kvh, qh) * inv_sqrt_d;
                         }
-                        const float inv_sum = 1.0f / (sum_exp > 0.0f ? sum_exp : 1.0f);
-                        for (int d = 0; d < head_dim; ++d) oh[d] *= inv_sum;
+                        softmax_inplace(my_scores, seq_len);
+
+                        std::memset(oh, 0, static_cast<size_t>(head_dim) * sizeof(float));
+                        for (int t = 0; t < seq_len; ++t) {
+                            const float w = my_scores[t];
+                            if (w > 1e-9f) kv.accum_v(logical_l, t, kvh, w, oh);
+                        }
                     }
+#if defined(_OPENMP)
+                    #pragma omp barrier
+#endif
+
+                    // Quantize AO for wo
+                    const bool wo_k = q_div256 && ggml_is_k_quant(L.wo->type);
+                    const bool wo_q = ggml_is_non_k_quant(L.wo->type) || (!q_div256 && ggml_is_k_quant(L.wo->type));
+                    for (int b = b0; b < b1; ++b) {
+                        const float* aob = pf_AO.data() + static_cast<size_t>(b) * q_dim;
+                        if (wo_k) quantize_act_q8_k(aob, pf_AO_q8k.data() + static_cast<size_t>(b) * nb_q256, q_dim);
+                        if (wo_q) quantize_act_q8(aob, pf_AO_q8.data() + static_cast<size_t>(b) * nb_q32, q_dim);
+                    }
+                    if (wo_k || wo_q) {
+#if defined(_OPENMP)
+                        #pragma omp barrier
+#endif
+                    }
+
+                    matmul_batch_rows_range(L.wo->data, L.wo->type, pf_AO.data(),
+                                            wo_q ? pf_AO_q8.data() : nullptr,
+                                            wo_k ? pf_AO_q8k.data() : nullptr,
+                                            nullptr, pf_XB.data(), B, hidden_size, q_dim, hr0, hr1);
+#if defined(_OPENMP)
+                    #pragma omp barrier
+#endif
+
+                    // Fused residual add + ffn_norm + pre-quantize XB ONCE for Gate & Up!
+                    const bool gu_k = h_div256 && (ggml_is_k_quant(L.w_gate->type) || ggml_is_k_quant(L.w_up->type));
+                    const bool gu_q = ggml_is_non_k_quant(L.w_gate->type) || ggml_is_non_k_quant(L.w_up->type) ||
+                                      (!h_div256 && (ggml_is_k_quant(L.w_gate->type) || ggml_is_k_quant(L.w_up->type)));
+                    for (int b = b0; b < b1; ++b) {
+                        float* xb_t = pf_X.data() + static_cast<size_t>(b) * hidden_size;
+                        float* xbb  = pf_XB.data() + static_cast<size_t>(b) * hidden_size;
+                        for (int d = 0; d < hidden_size; ++d) xb_t[d] += xbb[d];
+                        rms_norm(xbb, xb_t, L.ffn_norm.data(), hidden_size, rms_eps);
+                        if (gu_k) quantize_act_q8_k(xbb, pf_XB_q8k.data() + static_cast<size_t>(b) * nb_h256, hidden_size);
+                        if (gu_q) quantize_act_q8(xbb, pf_XB_q8.data() + static_cast<size_t>(b) * nb_h32, hidden_size);
+                    }
+#if defined(_OPENMP)
+                    #pragma omp barrier
+#endif
+
+                    const BlockQ8Act* guq8  = gu_q ? pf_XB_q8.data()  : nullptr;
+                    const BlockQ8_K*  guq8k = gu_k ? pf_XB_q8k.data() : nullptr;
+
+                    // Gate + Up batched matmul (no barrier between Gate and Up)
+                    matmul_batch_rows_range(L.w_gate->data, L.w_gate->type, pf_XB.data(), guq8, guq8k,
+                                            nullptr, pf_G.data(), B, ffn_size, hidden_size, fr0, fr1);
+                    matmul_batch_rows_range(L.w_up->data, L.w_up->type, pf_XB.data(), guq8, guq8k,
+                                            nullptr, pf_U.data(), B, ffn_size, hidden_size, fr0, fr1);
+#if defined(_OPENMP)
+                    #pragma omp barrier
+#endif
+
+                    // Parallel AVX2 silu_mul + quantize G for w_down
+                    const bool dn_k = f_div256 && ggml_is_k_quant(L.w_down->type);
+                    const bool dn_q = ggml_is_non_k_quant(L.w_down->type) || (!f_div256 && ggml_is_k_quant(L.w_down->type));
+                    for (int b = b0; b < b1; ++b) {
+                        float* gb = pf_G.data() + static_cast<size_t>(b) * ffn_size;
+                        const float* ub = pf_U.data() + static_cast<size_t>(b) * ffn_size;
+                        silu_mul(gb, ub, ffn_size);
+                        if (dn_k) quantize_act_q8_k(gb, pf_G_q8k.data() + static_cast<size_t>(b) * nb_f256, ffn_size);
+                        if (dn_q) quantize_act_q8(gb, pf_G_q8.data() + static_cast<size_t>(b) * nb_f32, ffn_size);
+                    }
+#if defined(_OPENMP)
+                    #pragma omp barrier
+#endif
+
+                    matmul_batch_rows_range(L.w_down->data, L.w_down->type, pf_G.data(),
+                                            dn_q ? pf_G_q8.data() : nullptr,
+                                            dn_k ? pf_G_q8k.data() : nullptr,
+                                            nullptr, pf_XB.data(), B, hidden_size, ffn_size, hr0, hr1);
+#if defined(_OPENMP)
+                    #pragma omp barrier
+#endif
+
+                    for (int b = b0; b < b1; ++b) {
+                        float* xb_t = pf_X.data() + static_cast<size_t>(b) * hidden_size;
+                        const float* xbb = pf_XB.data() + static_cast<size_t>(b) * hidden_size;
+                        for (int d = 0; d < hidden_size; ++d) xb_t[d] += xbb[d];
+                    }
+#if defined(_OPENMP)
+                    #pragma omp barrier
+#endif
                 }
 
-                matmul_batch(L.wo->data, L.wo->type, AO.data(), nullptr, XB.data(), B, hidden_size, q_dim);
-                for (size_t idx = 0; idx < static_cast<size_t>(B) * hidden_size; ++idx) X[idx] += XB[idx];
-
-                for (int b = 0; b < B; ++b) {
-                    rms_norm(XB.data() + static_cast<size_t>(b) * hidden_size,
-                             X.data() + static_cast<size_t>(b) * hidden_size,
-                             L.ffn_norm.data(), hidden_size, rms_eps);
+                if (n_loops > 1 && (loop_idx + 1) < n_loops && !skip_loop_final_norm) {
+                    for (int b = b0; b < b1; ++b) {
+                        float* xb_t = pf_X.data() + static_cast<size_t>(b) * hidden_size;
+                        float* xbb  = pf_XB.data() + static_cast<size_t>(b) * hidden_size;
+                        rms_norm(xbb, xb_t, output_norm.data(), hidden_size, rms_eps);
+                        std::memcpy(xb_t, xbb, static_cast<size_t>(hidden_size) * sizeof(float));
+                    }
+#if defined(_OPENMP)
+                    #pragma omp barrier
+#endif
                 }
-
-                matmul_batch(L.w_gate->data, L.w_gate->type, XB.data(), nullptr, G.data(), B, ffn_size, hidden_size);
-                matmul_batch(L.w_up->data,   L.w_up->type,   XB.data(), nullptr, U.data(), B, ffn_size, hidden_size);
-                silu_mul(G.data(), U.data(), B * ffn_size);
-
-                matmul_batch(L.w_down->data, L.w_down->type, G.data(), nullptr, XB.data(), B, hidden_size, ffn_size);
-                for (size_t idx = 0; idx < static_cast<size_t>(B) * hidden_size; ++idx) X[idx] += XB[idx];
             }
 
-            if (n_loops > 1 && (loop_idx + 1) < n_loops && !skip_loop_final_norm) {
-                for (int b = 0; b < B; ++b) {
-                    rms_norm(XB.data() + static_cast<size_t>(b) * hidden_size,
-                             X.data() + static_cast<size_t>(b) * hidden_size,
-                             output_norm.data(), hidden_size, rms_eps);
+            if (out_all_logits != nullptr) {
+                const bool lm_k = h_div256 && ggml_is_k_quant(lm_head->type);
+                const bool lm_q = ggml_is_non_k_quant(lm_head->type) || (!h_div256 && ggml_is_k_quant(lm_head->type));
+                for (int b = b0; b < b1; ++b) {
+                    float* xbb = pf_XB.data() + static_cast<size_t>(b) * hidden_size;
+                    rms_norm(xbb, pf_X.data() + static_cast<size_t>(b) * hidden_size, output_norm.data(), hidden_size, rms_eps);
+                    if (lm_k) quantize_act_q8_k(xbb, pf_XB_q8k.data() + static_cast<size_t>(b) * nb_h256, hidden_size);
+                    if (lm_q) quantize_act_q8(xbb, pf_XB_q8.data() + static_cast<size_t>(b) * nb_h32, hidden_size);
                 }
-                std::memcpy(X.data(), XB.data(), static_cast<size_t>(B) * hidden_size * sizeof(float));
+#if defined(_OPENMP)
+                #pragma omp barrier
+#endif
+                int vr0, vr1;
+                split_range_aligned(vocab_size, 2, tid, nthr, vr0, vr1);
+                matmul_batch_rows_range(lm_head->data, lm_head->type, pf_XB.data(),
+                                        lm_q ? pf_XB_q8.data() : nullptr,
+                                        lm_k ? pf_XB_q8k.data() : nullptr,
+                                        nullptr,
+                                        out_all_logits + static_cast<size_t>(off) * static_cast<size_t>(vocab_size),
+                                        B, vocab_size, hidden_size, vr0, vr1);
+            } else if (is_last_chunk && compute_last_logits) {
+                const bool lm_k = h_div256 && ggml_is_k_quant(lm_head->type);
+                const bool lm_q = ggml_is_non_k_quant(lm_head->type) || (!h_div256 && ggml_is_k_quant(lm_head->type));
+#if defined(_OPENMP)
+                #pragma omp single
+#endif
+                {
+                    const float* last_x = pf_X.data() + static_cast<size_t>(B - 1) * hidden_size;
+                    rms_norm(xb_buf.data(), last_x, output_norm.data(), hidden_size, rms_eps);
+                    if (lm_k) quantize_act_q8_k(xb_buf.data(), act_q8k_buf.data(), hidden_size);
+                    if (lm_q) quantize_act_q8(xb_buf.data(), act_q8_buf.data(), hidden_size);
+                }
+                int vr0, vr1;
+                split_range_aligned(vocab_size, 2, tid, nthr, vr0, vr1);
+                matvec_rows_range(lm_head->data, lm_head->type, xb_buf.data(),
+                                  lm_q ? act_q8_buf.data() : nullptr,
+                                  lm_k ? act_q8k_buf.data() : nullptr,
+                                  nullptr, logits_buf.data(), vr0, vr1, hidden_size);
             }
         }
 
-        kv.used = std::max(kv.used, base_pos + B);
-
-        if (is_last_chunk && compute_last_logits) {
-            const float* last_x = X.data() + static_cast<size_t>(B - 1) * hidden_size;
-            rms_norm(xb_buf.data(), last_x, output_norm.data(), hidden_size, rms_eps);
-            quantize_act_q8(xb_buf.data(), act_q8_buf.data(), hidden_size);
-            matvec(lm_head->data, lm_head->type, xb_buf.data(), act_q8_buf.data(), nullptr, logits_buf.data(), vocab_size, hidden_size);
-        }
+        kv.used = std::min(kv.max_ctx, std::max(kv.used, base_pos + B));
     }
 }
 
-int32_t TransformerEngine::sample_logits(
+// ============================================================================
+// Sampling (Fixed top_k<=0 full-vocab top_p + Fast O(V) Greedy Path)
+// ============================================================================
+
+void TransformerEngine::apply_repeat_penalty(
+    float* logits,
+    const FreakyGenParams& params,
+    const std::vector<int32_t>& recent_tokens
+) const {
+    if (params.repeat_penalty <= 1.0f || recent_tokens.empty()) return;
+    const size_t start = recent_tokens.size() > 64 ? recent_tokens.size() - 64 : 0;
+    int32_t seen[64];
+    int n_seen = 0;
+    for (size_t i = start; i < recent_tokens.size(); ++i) {
+        int32_t tid = recent_tokens[i];
+        if (tid < 0 || tid >= vocab_size) continue;
+        bool dup = false;
+        for (int s = 0; s < n_seen; ++s) {
+            if (seen[s] == tid) { dup = true; break; }
+        }
+        if (dup) continue;
+        seen[n_seen++] = tid;
+        if (logits[tid] > 0.0f) logits[tid] /= params.repeat_penalty;
+        else logits[tid] *= params.repeat_penalty;
+    }
+}
+
+void TransformerEngine::build_sample_distribution(
+    float* logits,
+    const FreakyGenParams& params,
+    const std::vector<int32_t>& recent_tokens
+) {
+    apply_repeat_penalty(logits, params, recent_tokens);
+
+    const float inv_t = 1.0f / params.temperature;
+    const float* lv = logits;
+    sample_cand_buf.clear();
+
+    if (params.top_k > 0 && params.top_k < vocab_size) {
+        const int k = params.top_k;
+        sample_cand_buf.reserve(static_cast<size_t>(vocab_size));
+        for (int32_t i = 0; i < vocab_size; ++i) {
+            sample_cand_buf.emplace_back(lv[i], i);
+        }
+        std::partial_sort(sample_cand_buf.begin(), sample_cand_buf.begin() + k, sample_cand_buf.end(),
+                          [](const auto& a, const auto& b) { return a.first > b.first; });
+        sample_cand_buf.resize(static_cast<size_t>(k));
+    } else {
+        // top_k <= 0: allow full vocab for top_p sampling without forcing k=64
+        float mx = lv[0];
+        int32_t best_idx = 0;
+        for (int32_t i = 1; i < vocab_size; ++i) {
+            if (lv[i] > mx) { mx = lv[i]; best_idx = i; }
+        }
+        const float thresh = mx - 18.0f * params.temperature;
+        for (int32_t i = 0; i < vocab_size; ++i) {
+            if (lv[i] >= thresh) {
+                sample_cand_buf.emplace_back(lv[i], i);
+            }
+        }
+        if (sample_cand_buf.empty()) {
+            sample_cand_buf.emplace_back(mx, best_idx);
+        }
+        std::sort(sample_cand_buf.begin(), sample_cand_buf.end(),
+                  [](const auto& a, const auto& b) { return a.first > b.first; });
+    }
+
+    const float mx = sample_cand_buf[0].first;
+    double sum = 0.0;
+    for (auto& c : sample_cand_buf) {
+        c.first = std::exp((c.first - mx) * inv_t);
+        sum += c.first;
+    }
+    const double inv_sum = 1.0 / (sum > 0.0 ? sum : 1.0);
+    for (auto& c : sample_cand_buf) c.first = static_cast<float>(c.first * inv_sum);
+
+    const float top_p = (params.top_p > 0.0f && params.top_p <= 1.0f) ? params.top_p : 0.95f;
+    float cum = 0.0f;
+    size_t cut = sample_cand_buf.size();
+    for (size_t i = 0; i < sample_cand_buf.size(); ++i) {
+        cum += sample_cand_buf[i].first;
+        if (cum >= top_p) { cut = i + 1; break; }
+    }
+    sample_cand_buf.resize(std::max<size_t>(1, cut));
+    const float inv_cum = 1.0f / (cum > 0.0f ? cum : 1.0f);
+    for (auto& c : sample_cand_buf) c.first *= inv_cum;
+}
+
+int32_t TransformerEngine::sample_logits_from(
+    float* logits,
     const FreakyGenParams& params,
     const std::vector<int32_t>& recent_tokens,
     uint64_t& rng_state
 ) {
-    // Repeat penalty on recent window
-    if (params.repeat_penalty > 1.0f && !recent_tokens.empty()) {
-        const size_t start = recent_tokens.size() > 64 ? recent_tokens.size() - 64 : 0;
-        for (size_t i = start; i < recent_tokens.size(); ++i) {
-            int32_t tid = recent_tokens[i];
-            if (tid >= 0 && tid < vocab_size) {
-                if (logits_buf[tid] > 0.0f) logits_buf[tid] /= params.repeat_penalty;
-                else logits_buf[tid] *= params.repeat_penalty;
+    // Fast O(V) greedy path when temperature <= 0 (zero allocation, zero sorting!)
+    if (params.temperature <= 1e-4f) {
+        apply_repeat_penalty(logits, params, recent_tokens);
+        const float* lv = logits;
+        float best_val = lv[0];
+        int32_t best_idx = 0;
+        for (int32_t i = 1; i < vocab_size; ++i) {
+            if (lv[i] > best_val) {
+                best_val = lv[i];
+                best_idx = i;
             }
         }
+        return best_idx;
     }
 
-    if (params.temperature <= 1e-4f) {
-        return static_cast<int32_t>(std::max_element(logits_buf.begin(), logits_buf.end()) - logits_buf.begin());
-    }
+    build_sample_distribution(logits, params, recent_tokens);
 
-    const int k = (params.top_k > 0 && params.top_k < vocab_size) ? params.top_k : std::min(64, vocab_size);
-    std::vector<std::pair<float, int32_t>> cand;
-    cand.reserve(static_cast<size_t>(vocab_size));
-    for (int32_t i = 0; i < vocab_size; ++i) cand.emplace_back(logits_buf[i], i);
-
-    std::partial_sort(cand.begin(), cand.begin() + k, cand.end(),
-                      [](const auto& a, const auto& b) { return a.first > b.first; });
-    cand.resize(static_cast<size_t>(k));
-
-    const float inv_t = 1.0f / params.temperature;
-    const float mx = cand[0].first;
-    double sum = 0.0;
-    for (auto& c : cand) {
-        c.first = std::exp((c.first - mx) * inv_t);
-        sum += c.first;
-    }
-    for (auto& c : cand) c.first = static_cast<float>(c.first / (sum > 0.0 ? sum : 1.0));
-
-    // Top-p nucleus cutoff
-    const float top_p = (params.top_p > 0.0f && params.top_p <= 1.0f) ? params.top_p : 0.95f;
-    float cum = 0.0f;
-    size_t cut = cand.size();
-    for (size_t i = 0; i < cand.size(); ++i) {
-        cum += cand[i].first;
-        if (cum >= top_p) { cut = i + 1; break; }
-    }
-    cand.resize(std::max<size_t>(1, cut));
-
-    float r = rng_uniform(rng_state) * cum;
+    float r = rng_uniform(rng_state);
     float acc = 0.0f;
-    for (const auto& c : cand) {
+    for (const auto& c : sample_cand_buf) {
         acc += c.first;
         if (r <= acc) return c.second;
     }
-    return cand.back().second;
+    return sample_cand_buf.back().second;
+}
+
+// Exact lossless speculative verification for deterministic draft token `draft_tok` (q(d)=1):
+// - Greedy (temp <= 1e-4): accepts iff argmax == draft_tok.
+// - Sampled (temp > 1e-4): accepts with exact target probability p_target(draft_tok);
+//   on reject, samples from exact residual distribution norm(p_target \ {draft_tok}).
+int32_t TransformerEngine::verify_or_sample_draft(
+    float* logits,
+    int32_t draft_tok,
+    const FreakyGenParams& params,
+    const std::vector<int32_t>& recent_tokens,
+    uint64_t& rng_state,
+    bool& accepted
+) {
+    if (params.temperature <= 1e-4f) {
+        int32_t best = sample_logits_from(logits, params, recent_tokens, rng_state);
+        accepted = (best == draft_tok);
+        return best;
+    }
+
+    build_sample_distribution(logits, params, recent_tokens);
+
+    float p_draft = 0.0f;
+    size_t draft_idx = sample_cand_buf.size();
+    for (size_t i = 0; i < sample_cand_buf.size(); ++i) {
+        if (sample_cand_buf[i].second == draft_tok) {
+            p_draft = sample_cand_buf[i].first;
+            draft_idx = i;
+            break;
+        }
+    }
+
+    const float u = rng_uniform(rng_state);
+    if (u < p_draft) {
+        accepted = true;
+        return draft_tok;
+    }
+
+    accepted = false;
+    const float rem_mass = std::max(0.0f, 1.0f - p_draft);
+    if (rem_mass <= 1e-7f || (sample_cand_buf.size() == 1 && draft_idx == 0)) {
+        accepted = true;
+        return draft_tok;
+    }
+    float r = rng_uniform(rng_state) * rem_mass;
+    float acc = 0.0f;
+    int32_t last_non_draft = sample_cand_buf[0].second;
+    for (size_t i = 0; i < sample_cand_buf.size(); ++i) {
+        if (i == draft_idx) continue;
+        last_non_draft = sample_cand_buf[i].second;
+        acc += sample_cand_buf[i].first;
+        if (r <= acc) return sample_cand_buf[i].second;
+    }
+    return last_non_draft;
 }
 
 int TransformerEngine::compact_kv(int sink_tokens, int keep_recent) {
@@ -612,8 +1098,10 @@ int TransformerEngine::compact_kv(int sink_tokens, int keep_recent) {
 bool TransformerEngine::resize_kv(int new_ctx, FreakyKvQuant new_quant) {
     if (new_ctx < 256) new_ctx = 256;
     if (new_ctx > info.max_context) new_ctx = info.max_context;
-    // Clear and reallocate (caller can replay prefix if needed, or preserve up to min)
     kv.allocate(n_logical_layers, new_ctx, n_kv_heads, head_dim, new_quant);
+    build_rope_table(new_ctx);
+    attn_scores_buf.resize(static_cast<size_t>(n_heads) * static_cast<size_t>(new_ctx));
+    pf_attn_scores.resize(static_cast<size_t>(std::max(1, get_engine_threads())) * static_cast<size_t>(new_ctx));
     info.active_context = new_ctx;
     info.kv_quant = new_quant;
     info.kv_cache_bytes = kv.bytes();
@@ -635,78 +1123,234 @@ int32_t TransformerEngine::generate(
     st.prompt_tokens = n_prompt;
     st.kv_capacity_tokens = kv.max_ctx;
 
-    int keep = std::max(0, std::min(kv_prefix_keep, std::min(kv.used, n_prompt - 1)));
+    const int orig_keep = std::max(0, std::min(kv_prefix_keep, std::min(kv.used, n_prompt - 1)));
+    int keep = orig_keep;
     kv.used = keep;
 
-    // Auto-compact if new prompt tokens would overflow KV capacity
-    int new_tokens = n_prompt - keep;
+    // Auto-compact if appending new prompt tokens would overflow KV capacity.
+    // Always preserve `prefill_ptr = prompt_tokens + orig_keep` and `new_tokens = n_prompt - orig_keep`
+    // so compaction never duplicates retained prefix tokens or writes past `kv.max_ctx`.
+    int new_tokens = n_prompt - orig_keep;
+    const int32_t* prefill_ptr = prompt_tokens + orig_keep;
     if (keep + new_tokens + 4 >= kv.max_ctx) {
-        if (keep > 128) {
-            int keep_rec = std::max(64, (kv.max_ctx - new_tokens - 64) / 2);
-            keep = compact_kv(64, std::min(keep_rec, keep - 64));
-            st.kv_compactions++;
+        const int sink = std::min(64, kv.max_ctx / 4);
+        if (keep > sink + 64 && new_tokens + sink + 6 <= kv.max_ctx) {
+            const int max_room = kv.max_ctx - new_tokens - 5 - sink;
+            const int keep_rec = std::max(1, std::min(keep - sink, std::min(max_room, std::max(64, max_room / 2))));
+            const int before = keep;
+            keep = compact_kv(sink, keep_rec);
+            if (keep < before) st.kv_compactions++;
         }
-        if (keep + new_tokens >= kv.max_ctx) {
+        if (keep + new_tokens + 4 >= kv.max_ctx) {
             kv.clear();
             keep = 0;
-            if (n_prompt >= kv.max_ctx) {
-                prompt_tokens += (n_prompt - (kv.max_ctx - 64));
-                n_prompt = kv.max_ctx - 64;
+            st.kv_compactions++;
+            const int max_prefill = std::max(1, kv.max_ctx - 64);
+            if (n_prompt > max_prefill) {
+                prefill_ptr = prompt_tokens + (n_prompt - max_prefill);
+                new_tokens = max_prefill;
+            } else {
+                prefill_ptr = prompt_tokens;
                 new_tokens = n_prompt;
             }
         }
     }
 
     auto t0 = std::chrono::steady_clock::now();
-    prefill_batch(prompt_tokens + keep, n_prompt - keep, keep, true);
+    prefill_batch(prefill_ptr, new_tokens, keep, true);
     auto t1 = std::chrono::steady_clock::now();
     st.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    st.forward_passes += (n_prompt - keep);
+    st.forward_passes += new_tokens;
 
     uint64_t rng = params.seed ? params.seed : static_cast<uint64_t>(t1.time_since_epoch().count());
-    std::vector<int32_t> recent;
-    recent.reserve(256);
-
     const int max_new = params.max_new_tokens > 0 ? params.max_new_tokens : 512;
-    auto td0 = std::chrono::steady_clock::now();
 
-    for (int step = 0; step < max_new; ++step) {
-        int32_t next_tok = sample_logits(params, recent, rng);
-        recent.push_back(next_tok);
+    std::vector<int32_t> recent;
+    recent.reserve(static_cast<size_t>(std::min(max_new, 512)));
+    std::vector<int32_t> history;
+    history.reserve(static_cast<size_t>(n_prompt) + static_cast<size_t>(std::min(max_new, 512)));
+    history.assign(prompt_tokens, prompt_tokens + n_prompt);
 
-        bool is_stop = (next_tok == info.eos_token_id);
+    auto is_stop_tok = [&](int32_t tok) -> bool {
+        if (tok == info.eos_token_id) return true;
         for (int s = 0; s < params.n_stop_tokens && s < 8; ++s) {
-            if (next_tok == params.stop_tokens[s]) { is_stop = true; break; }
+            if (tok == params.stop_tokens[s]) return true;
         }
-        if (is_stop) break;
+        return false;
+    };
 
-        st.generated_tokens++;
-        if (cb) {
-            int abort = cb(next_tok, n_loops > 1 ? 1 : 0, user_data);
-            if (abort != 0) {
-                st.stopped_by_user = 1;
-                break;
+    // Lossless Prompt/History N-gram Speculative Decoding (PLD):
+    // - Greedy (temp <= 1e-4): bit-for-bit exact argmax match.
+    // - Sampled (temp > 1e-4): exact speculative rejection sampling (identical marginal distribution).
+    constexpr int PLD_MAX_K = 4;
+    const bool pld_enabled = true;
+
+    auto find_ngram_draft = [&](int max_k, int32_t out_draft[PLD_MAX_K]) -> int {
+        if (max_k < 2) return 0;
+        const int H = static_cast<int>(history.size());
+        const int32_t last_tok = history[H - 1];
+        for (int n = 4; n >= 2; --n) {
+            if (H < n + 2) continue;
+            const int tail_start = H - n;
+            for (int i = H - n - 2; i >= 0; --i) {
+                if (history[i + n - 1] != last_tok) continue;
+                bool match = true;
+                for (int m = n - 2; m >= 0; --m) {
+                    if (history[i + m] != history[tail_start + m]) {
+                        match = false;
+                        break;
+                    }
+                }
+                if (!match) continue;
+                const int avail = std::min(max_k, H - (i + n));
+                int k = 0;
+                for (; k < avail; ++k) {
+                    const int32_t cand = history[i + n + k];
+                    if (is_stop_tok(cand)) break;
+                    out_draft[k] = cand;
+                }
+                if (k >= 2) return k;
             }
         }
+        return 0;
+    };
 
+    auto td0 = std::chrono::steady_clock::now();
+
+    // Sample & emit the first token from prefill logits
+    int32_t cur_tok = sample_logits_from(logits_buf.data(), params, recent, rng);
+    bool finished = false;
+    if (is_stop_tok(cur_tok)) {
+        finished = true;
+    } else {
+        recent.push_back(cur_tok);
+        history.push_back(cur_tok);
+        st.generated_tokens++;
+        if (cb) {
+            if (cb(cur_tok, n_loops > 1 ? 1 : 0, user_data) != 0) {
+                st.stopped_by_user = 1;
+                finished = true;
+            }
+        }
+        if (st.generated_tokens >= max_new) {
+            finished = true;
+        }
+    }
+
+    while (!finished && st.generated_tokens < max_new) {
         // Dynamic mid-generation KV compaction if hitting ceiling!
         if (kv.used >= kv.max_ctx - 2) {
             const int sink = std::min(64, kv.max_ctx / 4);
             const int max_keep = std::max(32, kv.used - sink - 32);
             const int keep_rec = std::min(max_keep, std::max(64, (kv.max_ctx * 5) / 8));
+            const int before = kv.used;
             int after = compact_kv(sink, keep_rec);
-            if (after < kv.used || after < kv.max_ctx - 1) {
+            if (after < before || after < kv.max_ctx - 1) {
                 st.kv_compactions++;
             }
             if (kv.used >= kv.max_ctx) {
-                break; // Safety guard against OOB
+                break;
             }
         }
 
-        int pos = kv.used;
-        int lp = 0;
-        forward_token(next_tok, pos, true, &lp);
-        st.forward_passes++;
+        const int cur_pos = kv.used;
+        const int rem_new = max_new - st.generated_tokens;
+
+        int K = 0;
+        int32_t draft[PLD_MAX_K];
+        if (pld_enabled) {
+            const int max_k = std::min(PLD_MAX_K, std::min(rem_new - 1, kv.max_ctx - cur_pos - 2));
+            if (max_k >= 2) {
+                K = find_ngram_draft(max_k, draft);
+            }
+        }
+
+        if (K >= 2) {
+            const int B = K + 1;
+            int32_t batch_toks[PLD_MAX_K + 1];
+            batch_toks[0] = cur_tok;
+            for (int k = 0; k < K; ++k) batch_toks[k + 1] = draft[k];
+
+            const size_t need_logits = static_cast<size_t>(B) * static_cast<size_t>(vocab_size);
+            if (pld_logits_buf.size() < need_logits) {
+                pld_logits_buf.resize(static_cast<size_t>(PLD_MAX_K + 1) * static_cast<size_t>(vocab_size));
+            }
+
+            prefill_batch_all_logits(batch_toks, B, cur_pos, pld_logits_buf.data());
+            st.forward_passes++;
+
+            // Verify sequentially: guaranteed to advance >= 1 token and up to K + 1 tokens!
+            for (int j = 0; j <= K; ++j) {
+                float* lv = pld_logits_buf.data() + static_cast<size_t>(j) * static_cast<size_t>(vocab_size);
+                bool draft_accepted = false;
+                const int32_t t_next = (j < K)
+                    ? verify_or_sample_draft(lv, draft[j], params, recent, rng, draft_accepted)
+                    : sample_logits_from(lv, params, recent, rng);
+
+                if (is_stop_tok(t_next)) {
+                    kv.used = cur_pos + j + 1;
+                    finished = true;
+                    break;
+                }
+
+                recent.push_back(t_next);
+                history.push_back(t_next);
+                st.generated_tokens++;
+                if (cb) {
+                    if (cb(t_next, n_loops > 1 ? 1 : 0, user_data) != 0) {
+                        st.stopped_by_user = 1;
+                        kv.used = cur_pos + j + 1;
+                        finished = true;
+                        break;
+                    }
+                }
+                if (st.generated_tokens >= max_new) {
+                    kv.used = cur_pos + j + 1;
+                    finished = true;
+                    break;
+                }
+
+                if (j < K) {
+                    if (draft_accepted) {
+                        continue; // Accepted draft[j], proceed to verify_logits[j + 1]
+                    }
+                    // First mismatch/rejection at j: roll back KV to keep cur_pos..cur_pos+j
+                    kv.used = cur_pos + j + 1;
+                    cur_tok = t_next;
+                    break;
+                } else {
+                    // All K drafts accepted + bonus token t_next; KV already holds cur_pos..cur_pos+K
+                    kv.used = cur_pos + K + 1;
+                    cur_tok = t_next;
+                }
+            }
+        } else {
+            int lp = 0;
+            forward_token(cur_tok, cur_pos, true, &lp);
+            st.forward_passes++;
+
+            const int32_t t_next = sample_logits_from(logits_buf.data(), params, recent, rng);
+            if (is_stop_tok(t_next)) {
+                finished = true;
+                break;
+            }
+
+            recent.push_back(t_next);
+            history.push_back(t_next);
+            st.generated_tokens++;
+            if (cb) {
+                if (cb(t_next, lp, user_data) != 0) {
+                    st.stopped_by_user = 1;
+                    finished = true;
+                    break;
+                }
+            }
+            if (st.generated_tokens >= max_new) {
+                finished = true;
+                break;
+            }
+            cur_tok = t_next;
+        }
     }
 
     auto td1 = std::chrono::steady_clock::now();

@@ -11,7 +11,8 @@ use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Padding, Paragraph};
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use std::hash::{Hash, Hasher};
 
 pub fn render_app(f: &mut Frame, app: &AppState) {
     let pal = Palette::for_mode(app.theme_mode);
@@ -177,17 +178,31 @@ fn render_canvas(f: &mut Frame, area: Rect, app: &AppState, pal: &Palette, light
     }
 
     let inner = Rect {
-        x: area.x.saturating_add(2),
+        x: area.x.saturating_add(2.min(area.width.saturating_sub(1))),
         y: area.y,
-        width: area.width.saturating_sub(4).max(20),
+        width: area.width.saturating_sub(4).max(1).min(area.width),
         height: area.height,
     };
 
     let mut lines: Vec<Line> = Vec::new();
-    let wrap_w = inner.width.saturating_sub(4).max(16) as usize;
+    let wrap_w = inner.width.saturating_sub(4).max(1) as usize;
     let accent = active_accent(app, pal);
 
-    for msg in &app.messages {
+    for (index, msg) in app.messages.iter().enumerate() {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        msg.content.hash(&mut hasher);
+        msg.model_label.hash(&mut hasher);
+        msg.meta_line.hash(&mut hasher);
+        format!("{:?}{:?}", msg.role, msg.accent_hint).hash(&mut hasher);
+        let signature = hasher.finish();
+        let theme = app.theme_mode.name().to_string();
+        if let Some((sig, width, thinking, cached_theme, cached)) = app.rendered_cache.borrow().get(&index) {
+            if *sig == signature && *width == wrap_w && *thinking == app.show_thinking && *cached_theme == theme {
+                lines.extend(cached.clone());
+                continue;
+            }
+        }
+        let start = lines.len();
         lines.push(Line::raw(""));
         match msg.role {
             MessageRole::User => {
@@ -216,38 +231,8 @@ fn render_canvas(f: &mut Frame, area: Rect, app: &AppState, pal: &Palette, light
                 }
                 lines.push(Line::from(hdr));
 
-                // Split optional <think>...</think> reasoning from main answer cleanly
-                let (think_part, answer_part) = split_thinking(&msg.content);
-                if let Some(th) = think_part {
-                    if app.show_thinking {
-                        lines.push(Line::from(vec![
-                            Span::styled("┆ ", Style::default().fg(pal.nanbeige_gold)),
-                            Span::styled("reasoning", Style::default().fg(pal.nanbeige_gold).add_modifier(Modifier::ITALIC)),
-                        ]));
-                        for wl in wrap_text(th.trim(), wrap_w) {
-                            lines.push(Line::from(vec![
-                                Span::styled("┆ ", Style::default().fg(pal.rule)),
-                                Span::styled(wl, Style::default().fg(pal.fg_muted).add_modifier(Modifier::ITALIC)),
-                            ]));
-                        }
-                    } else {
-                        let tok_est = th.split_whitespace().count();
-                        lines.push(Line::from(vec![
-                            Span::styled("┆ ", Style::default().fg(pal.rule)),
-                            Span::styled(
-                                format!("reasoning collapsed (~{tok_est} words · Ctrl+T to expand)"),
-                                Style::default().fg(pal.fg_dim).add_modifier(Modifier::ITALIC),
-                            ),
-                        ]));
-                    }
-                }
+                render_content(&mut lines, &msg.content, false, app.show_thinking, wrap_w, rail_col, pal);
 
-                for wl in wrap_text(answer_part.trim_start(), wrap_w) {
-                    lines.push(Line::from(vec![
-                        Span::styled("┃ ", Style::default().fg(rail_col)),
-                        Span::styled(wl, Style::default().fg(pal.fg)),
-                    ]));
-                }
             }
             MessageRole::System => {
                 for wl in wrap_text(&msg.content, wrap_w) {
@@ -258,6 +243,7 @@ fn render_canvas(f: &mut Frame, area: Rect, app: &AppState, pal: &Palette, light
                 }
             }
         }
+        app.rendered_cache.borrow_mut().insert(index, (signature, wrap_w, app.show_thinking, theme, lines[start..].to_vec()));
     }
 
     // Live streaming / diffusion crystallization block!
@@ -297,28 +283,7 @@ fn render_canvas(f: &mut Frame, area: Rect, app: &AppState, pal: &Palette, light
         lines.push(Line::from(hdr));
 
         if !app.streaming_text.is_empty() {
-            let (think_part, answer_part) = split_thinking(&app.streaming_text);
-            if let Some(th) = think_part {
-                if app.show_thinking {
-                    for wl in wrap_text(th.trim(), wrap_w) {
-                        lines.push(Line::from(vec![
-                            Span::styled("┆ ", Style::default().fg(pal.nanbeige_gold)),
-                            Span::styled(wl, Style::default().fg(pal.fg_muted).add_modifier(Modifier::ITALIC)),
-                        ]));
-                    }
-                } else {
-                    lines.push(Line::from(vec![
-                        Span::styled("┆ ", Style::default().fg(pal.nanbeige_gold)),
-                        Span::styled("thinking… (Ctrl+T to peek)", Style::default().fg(pal.fg_dim).add_modifier(Modifier::ITALIC)),
-                    ]));
-                }
-            }
-            for wl in wrap_text(answer_part.trim_start(), wrap_w) {
-                lines.push(Line::from(vec![
-                    Span::styled("┃ ", Style::default().fg(accent)),
-                    Span::styled(wl, Style::default().fg(pal.fg)),
-                ]));
-            }
+            render_content(&mut lines, &app.streaming_text, true, app.show_thinking, wrap_w, accent, pal);
         }
 
         // Basil-1B Live 32-token Diffusion Crystallization strip!
@@ -345,21 +310,13 @@ fn render_canvas(f: &mut Frame, area: Rect, app: &AppState, pal: &Palette, light
 
     lines.push(Line::raw(""));
 
-    let total_lines = lines.len() as u16;
-    let visible = inner.height;
-    let max_scroll = total_lines.saturating_sub(visible);
-    let scroll = if app.auto_scroll {
-        max_scroll
-    } else {
-        app.scroll_offset.min(max_scroll)
-    };
-
-    f.render_widget(
-        Paragraph::new(lines)
-            .scroll((scroll, 0))
-            .style(Style::default().bg(pal.bg)),
-        inner,
-    );
+    let visible = inner.height as usize;
+    let max_scroll = lines.len().saturating_sub(visible);
+    app.last_max_scroll.set(max_scroll);
+    let scroll = if app.auto_scroll { max_scroll } else { app.scroll_offset.min(max_scroll) };
+    // Slice first so Paragraph's u16 scroll field cannot truncate long histories.
+    let visible_lines: Vec<_> = lines.into_iter().skip(scroll).take(visible).collect();
+    f.render_widget(Paragraph::new(visible_lines).style(Style::default().bg(pal.bg)), inner);
 }
 
 fn render_welcome(f: &mut Frame, area: Rect, app: &AppState, pal: &Palette, light_mode: bool) {
@@ -548,9 +505,9 @@ fn render_composer(f: &mut Frame, area: Rect, app: &AppState, pal: &Palette, lig
         Span::styled(" · ", Style::default().fg(pal.fg_dim)),
         Span::styled(
             if compact {
-                "Enter send · ^M models · ^T think · ^C quit"
+                "Enter send · ^O/F2 models · ^T think · ^C quit"
             } else {
-                "Enter send · Ctrl+M models · Ctrl+T toggle think · /search HF · Ctrl+C quit"
+                "Enter send · Ctrl+O/F2 models · Ctrl+T reasoning · /search HF · Ctrl+C quit"
             },
             Style::default().fg(pal.fg_dim),
         ),
@@ -559,8 +516,8 @@ fn render_composer(f: &mut Frame, area: Rect, app: &AppState, pal: &Palette, lig
 }
 
 fn render_modal(f: &mut Frame, area: Rect, app: &AppState, pal: &Palette, light_mode: bool) {
-    let mw = area.width.saturating_sub(8).clamp(52, 98);
-    let mh = area.height.saturating_sub(6).clamp(16, 30);
+    let mw = area.width.saturating_sub(8).clamp(52, 98).min(area.width);
+    let mh = area.height.saturating_sub(6).clamp(16, 30).min(area.height);
     let modal = Rect {
         x: area.x + (area.width.saturating_sub(mw)) / 2,
         y: area.y + (area.height.saturating_sub(mh)) / 2,
@@ -745,11 +702,12 @@ fn render_help_modal(f: &mut Frame, area: Rect, pal: &Palette) {
         ("/pull <id|owner/repo>", "Check compatibility & download a model from HuggingFace"),
         ("/inspect <owner/repo>", "Inspect HuggingFace repo compatibility for your CPU/RAM"),
         ("/ctx <tokens|compact|auto>", "Adjust dynamic context window or trigger RoPE KV compaction"),
-        ("/think [on|off]", "Toggle <think> reasoning mode (Basil-1B & Nanbeige4.3-3B)"),
+        ("/think [on|off|show|hide|toggle]", "Set generation or reasoning display; Ctrl+T toggles display"),
         ("/mode <fast|balanced|stepwise>", "Set Basil-1B diffusion block-commit mode"),
         ("/loops <1..4>", "Tune Basil-1B core loop depth (4=max quality, 2=turbo)"),
         ("/quant <q4|q8|bf16>", "Select Basil-1B FCQ quantization tier"),
         ("/threads <n>", "Set Zen3 CPU worker threads (default: physical core count)"),
+        ("/temp <0.0..2.0>", "Set sampling temperature (0 = greedy, default 0.6)"),
         ("/bench", "Run C++20 AVX2/FMA/F16C kernel self-test & throughput benchmark"),
         ("/theme", "Cycle color theme (prism-ink · native-term · daylight)"),
         ("/clear", "Clear conversation & KV cache"),
@@ -771,23 +729,103 @@ fn render_help_modal(f: &mut Frame, area: Rect, pal: &Palette) {
     f.render_widget(Paragraph::new(lines), area);
 }
 
-fn split_thinking(text: &str) -> (Option<&str>, &str) {
-    if let Some(start) = text.find("<think>") {
-        let after_open = &text[start + "<think>".len()..];
-        if let Some(end) = after_open.find("</think>") {
-            let think = &after_open[..end];
-            let ans = &after_open[end + "</think>".len()..];
-            return (Some(think), ans);
+#[derive(Debug, PartialEq, Eq)]
+enum ContentSegment {
+    Answer(String),
+    Thinking { text: String, closed: bool },
+}
+
+fn parse_thinking(text: &str, is_streaming: bool) -> Vec<ContentSegment> {
+    let mut segments = Vec::new();
+    let mut start = 0;
+    let mut pos = 0;
+    let mut thinking = false;
+    let mut seen_think = false;
+    let mut fence = false;
+    let mut line_start = true;
+    while pos < text.len() {
+        let rest = &text[pos..];
+        if !thinking && line_start {
+            let spaces = rest.bytes().take_while(|b| *b == b' ').count();
+            if spaces <= 3 && rest[spaces..].starts_with("```") {
+                // Only treat as fenced code delimiter when not inline ```code``` on one line
+                let after = &rest[spaces + 3..];
+                let line_end = after.find('\n').unwrap_or(after.len());
+                if !after[..line_end].contains("```") {
+                    fence = !fence;
+                }
+            }
         }
-        return (Some(after_open), "");
+        if !fence && !thinking && rest.starts_with("<think>") {
+            if pos > start { segments.push(ContentSegment::Answer(text[start..pos].to_string())); }
+            pos += "<think>".len(); start = pos; thinking = true; seen_think = true; line_start = false; continue;
+        }
+        if (thinking || (!fence && !seen_think)) && rest.starts_with("</think>") {
+            segments.push(ContentSegment::Thinking { text: text[start..pos].to_string(), closed: true });
+            pos += "</think>".len(); start = pos; thinking = false; seen_think = true; fence = false; line_start = false; continue;
+        }
+        let ch = rest.chars().next().unwrap();
+        pos += ch.len_utf8();
+        line_start = ch == '\n';
     }
-    (None, text)
+    if thinking {
+        segments.push(ContentSegment::Thinking { text: text[start..].to_string(), closed: false });
+    } else if start < text.len() {
+        segments.push(ContentSegment::Answer(text[start..].to_string()));
+    }
+    if is_streaming && !fence {
+        if let Some(last) = segments.last_mut() {
+            let text = match last { ContentSegment::Answer(text) | ContentSegment::Thinking { text, .. } => text };
+            let mut end = text.len();
+            for tag in ["<think>", "</think>"] {
+                for (n, _) in tag.char_indices().skip(1) {
+                    if text.ends_with(&tag[..n]) { end = end.min(text.len() - n); }
+                }
+            }
+            text.truncate(end);
+        }
+    }
+    segments
+}
+
+fn render_content(lines: &mut Vec<Line<'static>>, text: &str, streaming: bool, show: bool, width: usize, rail: Color, pal: &Palette) {
+    let segments = parse_thinking(text, streaming);
+    let has_answer = segments.iter().any(|s| matches!(s, ContentSegment::Answer(t) if !t.trim().is_empty()));
+    let mut after_thinking = false;
+    for segment in segments {
+        match segment {
+            ContentSegment::Answer(text) => {
+                let text = if after_thinking { text.trim_start_matches(['\r', '\n']) } else { &text };
+                for line in wrap_text(text, width) {
+                    lines.push(Line::from(vec![Span::styled("┃ ", Style::default().fg(rail)), Span::styled(line, Style::default().fg(pal.fg))]));
+                }
+                after_thinking = false;
+            }
+            ContentSegment::Thinking { text, closed } => {
+                let n = text.split_whitespace().count();
+                if show {
+                    for line in wrap_text(text.trim_matches(['\r', '\n']), width) {
+                        lines.push(Line::from(vec![Span::styled("┆ ", Style::default().fg(pal.nanbeige_gold)), Span::styled(line, Style::default().fg(pal.fg_muted).add_modifier(Modifier::ITALIC))]));
+                    }
+                } else {
+                    let title = if !closed && streaming { "thinking…" } else if !closed { "reasoning (unfinished" } else { "reasoning collapsed (" };
+                    let summary = if !closed && streaming { format!("{title} (~{n} words · Ctrl+T to expand)") } else { format!("{title} · ~{n} words · Ctrl+T to expand)").replace("( ·", "(") };
+                    lines.push(Line::from(vec![Span::styled("┆ ", Style::default().fg(pal.nanbeige_gold)), Span::styled(summary, Style::default().fg(pal.fg_dim).add_modifier(Modifier::ITALIC))]));
+                    if !closed && !streaming && !has_answer {
+                        lines.push(Line::from(Span::styled("  Reasoning ended before an answer; press Ctrl+T to view it.", Style::default().fg(pal.fg_dim))));
+                    }
+                }
+                after_thinking = true;
+            }
+        }
+    }
 }
 
 fn wrap_text(text: &str, width: usize) -> Vec<String> {
     if text.is_empty() {
         return vec![];
     }
+    let width = width.max(1);
     let mut out = Vec::new();
     for raw_line in text.lines() {
         if raw_line.is_empty() {
@@ -797,12 +835,12 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
         let mut cur = String::new();
         for word in raw_line.split_inclusive(' ') {
             if !cur.is_empty() && cur.width() + word.width() > width {
-                out.push(cur.trim_end().to_string());
+                out.push(cur.clone());
                 cur.clear();
             }
             if word.width() > width {
                 for ch in word.chars() {
-                    if cur.width() + 1 >= width {
+                    if !cur.is_empty() && cur.width() + ch.width().unwrap_or(0) > width {
                         out.push(cur);
                         cur = String::new();
                     }
@@ -813,7 +851,7 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
             }
         }
         if !cur.is_empty() {
-            out.push(cur.trim_end().to_string());
+            out.push(cur.clone());
         }
     }
     out
@@ -833,4 +871,45 @@ fn short_cpu_name(full: &str) -> String {
         .replace("(TM)", "")
         .trim()
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn a(s: &str) -> ContentSegment { ContentSegment::Answer(s.into()) }
+    fn t(s: &str, closed: bool) -> ContentSegment { ContentSegment::Thinking { text: s.into(), closed } }
+
+    #[test]
+    fn reasoning_segments_preserve_all_text_and_code() {
+        assert_eq!(parse_thinking("<think>x</think>answer", false), vec![t("x", true), a("answer")]);
+        assert_eq!(parse_thinking("prefix<think>x</think>mid<think>y</think>end", false), vec![a("prefix"),t("x",true),a("mid"),t("y",true),a("end")]);
+        assert_eq!(parse_thinking("orphan</think>answer", false), vec![t("orphan",true),a("answer")]);
+        assert_eq!(parse_thinking("<think>work<thi", true), vec![t("work",false)]);
+        assert_eq!(parse_thinking("<think>work", false), vec![t("work",false)]);
+        assert_eq!(parse_thinking("```html\n<think>code</think>\n```\nanswer", false), vec![a("```html\n<think>code</think>\n```\nanswer")]);
+        assert_eq!(parse_thinking("```html\n<thi", true), vec![a("```html\n<thi")]);
+        assert_eq!(parse_thinking("<think>a</think>use </think> ok", false), vec![t("a", true), a("use </think> ok")]);
+        assert_eq!(parse_thinking("<think>\n```x```\n</think>\n42", false), vec![t("\n```x```\n", true), a("\n42")]);
+    }
+
+    #[test]
+    fn wrapping_preserves_indentation_and_handles_narrow_width() {
+        assert_eq!(wrap_text("    let x = 1;", 40), vec!["    let x = 1;"]);
+        assert_eq!(wrap_text("abc", 1), vec!["a", "b", "c"]);
+        assert_eq!(wrap_text("abc", 0), vec!["a", "b", "c"]);
+    }
+    #[test]
+    fn tiny_terminal_renders_without_panic() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut app = AppState::new(crate::ffi::CpuInfo::detect());
+        app.messages.push(crate::tui::app::ChatMessage { role: MessageRole::Assistant, model_label: "test".into(), content: "<think>x</think>\n    answer".into(), meta_line: None, accent_hint: None });
+        for (width, height) in [(1, 1), (3, 10), (20, 10), (80, 24)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal.draw(|f| render_app(f, &app)).unwrap();
+            app.modal = ModalMode::Help;
+            terminal.draw(|f| render_app(f, &app)).unwrap();
+            app.modal = ModalMode::None;
+        }
+    }
+
 }

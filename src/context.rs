@@ -151,21 +151,39 @@ impl ContextGovernor {
         }
         let mut out = String::with_capacity(content.len());
         let mut rest = content;
-        while let Some(start) = rest.find("<think>") {
-            out.push_str(&rest[..start]);
-            let after_open = &rest[start + "<think>".len()..];
-            if let Some(end) = after_open.find("</think>") {
-                self.pruned_think_tokens += (end + "<think></think>".len()) / 4;
-                rest = after_open[end + "</think>".len()..].trim_start();
-            } else {
-                // Unclosed thinking block — drop remainder
-                self.pruned_think_tokens += (after_open.len() + "<think>".len()) / 4;
-                rest = "";
-                break;
+        while !rest.is_empty() {
+            let open = rest.find("<think>");
+            let close = rest.find("</think>");
+            match (open, close) {
+                (Some(start), Some(end)) if end < start => {
+                    let removed = end + "</think>".len();
+                    self.pruned_think_tokens += removed / 4;
+                    rest = rest[removed..].trim_start_matches(['\r', '\n']);
+                }
+                (Some(start), _) => {
+                    out.push_str(&rest[..start]);
+                    let after = &rest[start + "<think>".len()..];
+                    if let Some(end) = after.find("</think>") {
+                        self.pruned_think_tokens += ("<think>".len() + end + "</think>".len()) / 4;
+                        rest = &after[end + "</think>".len()..];
+                        if out.is_empty() || out.ends_with('\n') { rest = rest.trim_start_matches(['\r', '\n']); }
+                    } else {
+                        self.pruned_think_tokens += ("<think>".len() + after.len()) / 4;
+                        break;
+                    }
+                }
+                (None, Some(end)) => {
+                    self.pruned_think_tokens += (end + "</think>".len()) / 4;
+                    rest = rest[end + "</think>".len()..].trim_start_matches(['\r', '\n']);
+                }
+                (None, None) => { out.push_str(rest); break; }
             }
         }
-        out.push_str(rest);
-        out.trim().to_string()
+        out
+    }
+
+    pub fn commit_resize(&mut self, new_ctx: i32) {
+        if new_ctx > 0 { self.active_ctx = new_ctx; }
     }
 
     /// Inspect live system RAM + CPU load + KV fill ratio and return dynamic adjustment recommendation.
@@ -177,8 +195,11 @@ impl ContextGovernor {
         // 1. RAM guard: if available RAM dips under 4.5 GB, step down concurrency & compact aggressively
         if self.auto_adjust && host.avail_ram_gb > 0.1 && host.avail_ram_gb < 4.5 {
             self.pressure = PressureState::Guarded;
-            let new_threads = (self.max_threads / 2).max(2);
-            self.active_threads = new_threads;
+            let new_threads = (self.max_threads / 2).max(1).min(self.max_threads);
+            if self.active_threads != new_threads {
+                self.active_threads = new_threads;
+                crate::ffi::set_num_threads(new_threads);
+            }
             let target_ctx = (self.active_ctx / 2).max(1024);
             let ev = GovernorEvent {
                 summary: format!(
@@ -189,11 +210,14 @@ impl ContextGovernor {
                 pressure: PressureState::Guarded,
             };
             self.last_event = Some(ev.clone());
-            return ContextAction::ShrinkAndThrottle {
-                new_ctx: target_ctx,
-                new_threads,
-                event: ev,
-            };
+            if target_ctx < self.active_ctx {
+                return ContextAction::ShrinkAndThrottle {
+                    new_ctx: target_ctx,
+                    new_threads,
+                    event: ev,
+                };
+            }
+            return ContextAction::None;
         }
 
         // 2. High context fill (>82%): trigger attention-sink + sliding-window KV compaction
@@ -304,4 +328,26 @@ mod tests {
         let kept = gov.prune_historical_thinking("<think>keep</think>\nok");
         assert_eq!(kept, "<think>keep</think>\nok");
     }
+    #[test]
+    fn pruning_preserves_indent_and_handles_orphans_and_multiple_blocks() {
+        let mut gov = ContextGovernor::new(&CpuInfo::detect());
+        assert_eq!(gov.prune_historical_thinking("a<think>x</think>\n    code<think>y</think>\nend"), "a\n    code\nend");
+        assert_eq!(gov.prune_historical_thinking("hidden</think>\n    code"), "    code");
+        assert_eq!(gov.prune_historical_thinking("prefix<think>unfinished"), "prefix");
+        assert_eq!(gov.prune_historical_thinking("first<think>x</think>\nsecond"), "first\nsecond");
+        assert_eq!(gov.prune_historical_thinking("    untouched\n"), "    untouched\n");
+    }
+
+    #[test]
+    fn resize_commits_actual_capacity() {
+        let mut gov = ContextGovernor::new(&CpuInfo::detect());
+        gov.commit_resize(4096);
+        assert_eq!(gov.active_ctx, 4096);
+        gov.commit_resize(-1);
+        assert_eq!(gov.active_ctx, 4096);
+        gov.auto_adjust = false;
+        assert!(matches!(gov.evaluate_before_turn(100, 20), ContextAction::None));
+        assert_eq!(gov.active_ctx, 4096);
+    }
+
 }

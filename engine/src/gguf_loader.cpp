@@ -151,7 +151,10 @@ bool GgufFile::load(const std::string& path, std::string& err) {
         close();
         return false;
     }
-    madvise(mmap_ptr, mmap_size, MADV_RANDOM);
+    madvise(mmap_ptr, mmap_size, MADV_NORMAL);
+#ifdef MADV_HUGEPAGE
+    madvise(mmap_ptr, mmap_size, MADV_HUGEPAGE);
+#endif
 
     Cursor cur{static_cast<const uint8_t*>(mmap_ptr), mmap_size, 0};
     if (!cur.has(4) || std::memcmp(cur.ptr, "GGUF", 4) != 0) {

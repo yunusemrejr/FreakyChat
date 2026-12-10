@@ -4,7 +4,13 @@
 #include <cstdint>
 #include <cstring>
 #include <cmath>
+#include <cstdlib>
+#include <memory>
 #include <vector>
+
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 namespace freaky {
 
@@ -97,6 +103,41 @@ struct alignas(64) BlockQ8Act {
     float sum_d_hi;   // d * sum(qs[16..31]) (for Q6_K 16-elem sub-blocks)
 };
 
+// Runtime fast 256-element superblock activation for K-quant integer inner-loop AVX2 dot products
+struct alignas(64) BlockQ8_K {
+    float d;
+    int8_t qs[256];
+    int16_t bsums[16];
+};
+
+// 64-byte aligned load-time repacked weight matrix for MR=8 x NR=4 Zen 3 AVX2 GEMM (Q4_0 / Q8_0)
+struct AlignedBufferDeleter {
+    void operator()(uint8_t* p) const noexcept { std::free(p); }
+};
+
+struct RepackedMatrix {
+    std::unique_ptr<uint8_t, AlignedBufferDeleter> data;
+    size_t nbytes = 0;
+    GgmlType type = GGML_TYPE_F32;
+    int rows = 0;
+    int cols = 0;
+    int rows_padded = 0; // multiple of 8
+
+    bool empty() const noexcept { return !data || rows <= 0 || cols <= 0; }
+    void allocate(size_t bytes) {
+        data.reset();
+        nbytes = 0;
+        if (bytes == 0) return;
+        size_t alloc_sz = (bytes + 63u) & ~size_t(63u);
+        void* p = nullptr;
+        if (posix_memalign(&p, 64, alloc_sz) == 0 && p != nullptr) {
+            std::memset(p, 0, alloc_sz);
+            data.reset(static_cast<uint8_t*>(p));
+            nbytes = alloc_sz;
+        }
+    }
+};
+
 inline size_t ggml_block_size(GgmlType t) {
     switch (t) {
         case GGML_TYPE_F32:  return 1;
@@ -154,6 +195,16 @@ inline const char* ggml_type_name(GgmlType t) {
     }
 }
 
+inline bool ggml_is_k_quant(GgmlType t) {
+    return t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q6_K;
+}
+
+inline bool ggml_is_non_k_quant(GgmlType t) {
+    return t == GGML_TYPE_Q4_0 || t == GGML_TYPE_Q4_1 ||
+           t == GGML_TYPE_Q5_0 || t == GGML_TYPE_Q5_1 ||
+           t == GGML_TYPE_Q8_0;
+}
+
 // Fast FP16 / BF16 conversions
 float fp16_to_fp32(uint16_t h);
 uint16_t fp32_to_fp16(float f);
@@ -171,8 +222,37 @@ inline uint16_t fp32_to_bf16(float f) {
     return static_cast<uint16_t>(u >> 16);
 }
 
-// Online activation quantization (FP32 -> BlockQ8Act, 32-elem blocks)
+#if defined(__AVX2__)
+// Fast AVX2 exp(x) approximation (relative accuracy < 2e-7 on [-87.3, 88.3])
+static inline __m256 fast_exp_avx2(__m256 x) {
+    const __m256 v_min   = _mm256_set1_ps(-87.33654475f);
+    const __m256 v_max   = _mm256_set1_ps(88.37626266f);
+    const __m256 v_log2e = _mm256_set1_ps(1.44269504088896341f);
+    const __m256 v_ln2hi = _mm256_set1_ps(0.693359375f);
+    const __m256 v_ln2lo = _mm256_set1_ps(-2.12194440e-4f);
+
+    x = _mm256_max_ps(v_min, _mm256_min_ps(v_max, x));
+    __m256 n = _mm256_round_ps(_mm256_mul_ps(x, v_log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m256 r = _mm256_fnmadd_ps(n, v_ln2hi, x);
+    r = _mm256_fnmadd_ps(n, v_ln2lo, r);
+
+    // Degree-5 minimax / Taylor polynomial on |r| <= ln(2)/2
+    __m256 p = _mm256_set1_ps(1.38888889e-3f);               // 1/720
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(8.33333333e-3f)); // 1/120
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(4.16666667e-2f)); // 1/24
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.66666667e-1f)); // 1/6
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(5.0e-1f));        // 1/2
+    p = _mm256_fmadd_ps(p, _mm256_mul_ps(r, r), _mm256_add_ps(r, _mm256_set1_ps(1.0f)));
+
+    __m256i ni = _mm256_add_epi32(_mm256_cvtps_epi32(n), _mm256_set1_epi32(127));
+    __m256 pow2n = _mm256_castsi256_ps(_mm256_slli_epi32(ni, 23));
+    return _mm256_mul_ps(p, pow2n);
+}
+#endif
+
+// Online activation quantization (AVX2 vectorized, zero scalar lrintf)
 void quantize_act_q8(const float* x, BlockQ8Act* out, int n);
+void quantize_act_q8_k(const float* x, BlockQ8_K* out, int n);
 
 // Weight quantization helpers (for Basil-1B BF16 -> Q4_0 / Q8_0 FCQ cache)
 void quantize_row_q4_0(const float* x, BlockQ4_0* out, int n);
@@ -181,7 +261,7 @@ void quantize_row_q8_0(const float* x, BlockQ8_0* out, int n);
 // Row dequantization (embeddings, norms, reference checks)
 void dequantize_row(const void* src, GgmlType type, float* dst, int n);
 
-// Core AVX2+FMA+F16C dot products (pre-quantized Q8 activation or raw FP32)
+// Core AVX2+FMA+F16C dot products (pre-quantized Q8 / Q8_K activation or raw FP32)
 float vec_dot_q4_0_q8(const BlockQ4_0* w, const BlockQ8Act* x, int n);
 float vec_dot_q4_1_q8(const BlockQ4_1* w, const BlockQ8Act* x, int n);
 float vec_dot_q5_0_q8(const BlockQ5_0* w, const BlockQ8Act* x, int n);
@@ -190,12 +270,70 @@ float vec_dot_q8_0_q8(const BlockQ8_0* w, const BlockQ8Act* x, int n);
 float vec_dot_q4_k_q8(const BlockQ4_K* w, const BlockQ8Act* x, int n);
 float vec_dot_q5_k_q8(const BlockQ5_K* w, const BlockQ8Act* x, int n);
 float vec_dot_q6_k_q8(const BlockQ6_K* w, const BlockQ8Act* x, int n);
+float vec_dot_q4_k_q8_k(const BlockQ4_K* w, const BlockQ8_K* x, int n);
+float vec_dot_q5_k_q8_k(const BlockQ5_K* w, const BlockQ8_K* x, int n);
+float vec_dot_q6_k_q8_k(const BlockQ6_K* w, const BlockQ8_K* x, int n);
 float vec_dot_f16_f32(const uint16_t* w, const float* x, int n);
 float vec_dot_bf16_f32(const uint16_t* w, const float* x, int n);
 float vec_dot_f32_f32(const float* w, const float* x, int n);
 
+// Range helpers callable from inside an existing #pragma omp parallel region (NO nested OpenMP)
+void matvec_rows_range(
+    const void* W,
+    GgmlType wtype,
+    const float* x,
+    const BlockQ8Act* x_q8,
+    const BlockQ8_K* x_q8k,
+    const float* bias,
+    float* y,
+    int r_begin,
+    int r_end,
+    int in_dim
+);
+
+void matvec_gate_up_silu_range(
+    const void* Wg,
+    GgmlType tg,
+    const void* Wu,
+    GgmlType tu,
+    const float* x,
+    const BlockQ8Act* x_q8,
+    const BlockQ8_K* x_q8k,
+    float* out,
+    int r_begin,
+    int r_end,
+    int in_dim
+);
+
+void matmul_batch_rows_range(
+    const void* W,
+    GgmlType wtype,
+    const float* X,
+    const BlockQ8Act* X_q8,
+    const BlockQ8_K* X_q8k,
+    const float* bias,
+    float* Y,
+    int seq_len,
+    int out_dim,
+    int in_dim,
+    int r_begin,
+    int r_end
+);
+
+// Load-time weight repacking & MR=8 x NR=4 AVX2 GEMM microkernel (callable inside #pragma omp parallel)
+void repack_q4_0_8x(const void* src, int rows, int cols, RepackedMatrix& dst);
+void repack_q8_0_8x(const void* src, int rows, int cols, RepackedMatrix& dst);
+void matmul_repacked_range(
+    const RepackedMatrix& W,
+    const BlockQ8Act* X_q8,
+    const float* bias,
+    float* Y,
+    int seq_len,
+    int r_begin,
+    int r_end
+);
+
 // Matrix-vector multiply: y[out_dim] = W[out_dim, in_dim] * x[in_dim] (+ optional bias)
-// Uses 2-row/4-row unrolling + OpenMP physical-core parallelism
 void matvec(
     const void* W,
     GgmlType wtype,
@@ -220,7 +358,7 @@ void matmul_batch(
     int in_dim
 );
 
-// Normalization & activation kernels
+// Normalization, activation & cached RoPE kernels
 void rms_norm(float* out, const float* x, const float* weight, int n, float eps);
 void layer_norm_no_bias(float* out, const float* x, const float* weight, int n, float eps);
 void silu_mul(float* gate, const float* up, int n);
@@ -231,6 +369,10 @@ void softmax_inplace(float* x, int n);
 void apply_rope_single(
     float* vec, int n_heads, int head_dim, int rope_dim,
     int pos, float freq_base, bool norm_interleaved
+);
+void apply_rope_cached(
+    float* vec, int n_heads, int head_dim, int rope_dim,
+    const float* cos_row, const float* sin_row, bool norm_interleaved
 );
 
 // Quantized KV cache dot & weighted-value accumulate (Q8_0 and F16)

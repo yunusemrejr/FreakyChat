@@ -31,11 +31,101 @@ inline uint64_t xorshift64(uint64_t& s) {
     return x;
 }
 
+inline float rng_uniform(uint64_t& s) {
+    return static_cast<float>((xorshift64(s) >> 40) & 0xFFFFFFu) / 16777216.0f;
+}
+
 // Box-Muller Gaussian N(0, 1)
 inline float rng_normal(uint64_t& s) {
-    float u1 = std::max(1e-7f, static_cast<float>((xorshift64(s) >> 40) & 0xFFFFFFu) / 16777216.0f);
-    float u2 = static_cast<float>((xorshift64(s) >> 40) & 0xFFFFFFu) / 16777216.0f;
+    float u1 = std::max(1e-7f, rng_uniform(s));
+    float u2 = rng_uniform(s);
     return std::sqrt(-2.0f * std::log(u1)) * std::cos(6.28318530718f * u2);
+}
+
+inline void split_range(int total, int tid, int nthr, int& b0, int& b1) {
+    b0 = (total * tid) / nthr;
+    b1 = (total * (tid + 1)) / nthr;
+}
+
+inline void split_rows_aligned(int rows, int align, int tid, int nthr, int& r0, int& r1) {
+    const int n_blk = (rows + align - 1) / align;
+    r0 = ((n_blk * tid) / nthr) * align;
+    r1 = ((n_blk * (tid + 1)) / nthr) * align;
+}
+
+#if defined(__AVX2__)
+inline float basil_hmax256_ps(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 m  = _mm_max_ps(lo, hi);
+    m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+    m = _mm_max_ss(m, _mm_shuffle_ps(m, m, 1));
+    return _mm_cvtss_f32(m);
+}
+#endif
+
+inline void vec_axpy_f32(float* dst, float a, const float* x, int n) {
+    int i = 0;
+#if defined(__AVX2__)
+    const __m256 va = _mm256_set1_ps(a);
+    for (; i + 8 <= n; i += 8) {
+        __m256 vd = _mm256_loadu_ps(dst + i);
+        __m256 vx = _mm256_loadu_ps(x + i);
+        _mm256_storeu_ps(dst + i, _mm256_fmadd_ps(va, vx, vd));
+    }
+#endif
+    for (; i < n; ++i) dst[i] += a * x[i];
+}
+
+inline void vec_add_inplace_f32(float* dst, const float* x, int n) {
+    int i = 0;
+#if defined(__AVX2__)
+    for (; i + 8 <= n; i += 8) {
+        _mm256_storeu_ps(dst + i, _mm256_add_ps(_mm256_loadu_ps(dst + i), _mm256_loadu_ps(x + i)));
+    }
+#endif
+    for (; i < n; ++i) dst[i] += x[i];
+}
+
+inline void vec_modulate_f32(float* dst, const float* src, const float* scale, const float* shift, int n) {
+    int i = 0;
+#if defined(__AVX2__)
+    const __m256 vone = _mm256_set1_ps(1.0f);
+    for (; i + 8 <= n; i += 8) {
+        __m256 vx = _mm256_loadu_ps(src + i);
+        __m256 vs = _mm256_add_ps(vone, _mm256_loadu_ps(scale + i));
+        __m256 vb = _mm256_loadu_ps(shift + i);
+        _mm256_storeu_ps(dst + i, _mm256_fmadd_ps(vx, vs, vb));
+    }
+#endif
+    for (; i < n; ++i) dst[i] = src[i] * (1.0f + scale[i]) + shift[i];
+}
+
+inline void vec_gated_residual_f32(float* dst, const float* gate, const float* src, int n) {
+    int i = 0;
+#if defined(__AVX2__)
+    for (; i + 8 <= n; i += 8) {
+        __m256 vd = _mm256_loadu_ps(dst + i);
+        __m256 vg = _mm256_loadu_ps(gate + i);
+        __m256 vs = _mm256_loadu_ps(src + i);
+        _mm256_storeu_ps(dst + i, _mm256_fmadd_ps(vg, vs, vd));
+    }
+#endif
+    for (; i < n; ++i) dst[i] += gate[i] * src[i];
+}
+
+inline void vec_diag_write_f32(float* hs, const float* alpha, const float* delta, const float* ps, int n) {
+    int i = 0;
+#if defined(__AVX2__)
+    for (; i + 8 <= n; i += 8) {
+        __m256 vh = _mm256_loadu_ps(hs + i);
+        __m256 va = _mm256_loadu_ps(alpha + i);
+        __m256 vd = _mm256_loadu_ps(delta + i);
+        __m256 vp = _mm256_loadu_ps(ps + i);
+        _mm256_storeu_ps(hs + i, _mm256_fmadd_ps(vd, vp, _mm256_mul_ps(va, vh)));
+    }
+#endif
+    for (; i < n; ++i) hs[i] = alpha[i] * hs[i] + delta[i] * ps[i];
 }
 
 inline float softplus(float x) {
@@ -293,6 +383,9 @@ bool MappedBlob::map_file(const std::string& path, std::string& err) {
     size = static_cast<size_t>(st.st_size);
     ptr = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
     if (ptr == MAP_FAILED) { ptr = nullptr; err = "mmap failed: " + path; close(); return false; }
+#ifdef MADV_HUGEPAGE
+    (void)madvise(ptr, size, MADV_HUGEPAGE);
+#endif
     return true;
 }
 
@@ -675,6 +768,10 @@ bool BasilEngine::load(
         }
     }
     if (!ok) return false;
+    if (static_cast<int>(inv_freq.size()) < head_dim / 2) {
+        err = "Invalid rotary_emb.inv_freq length";
+        return false;
+    }
 
     int active_ctx = (n_ctx > 0) ? std::min(n_ctx, max_seq_len) : std::min(4096, max_seq_len);
     active_ctx = (active_ctx / block_size) * block_size;
@@ -682,6 +779,10 @@ bool BasilEngine::load(
 
     const int n_logical = (n_layers - (loop_end - loop_start)) + (loop_end - loop_start) * default_loops;
     x0_kv.allocate(n_logical, active_ctx, n_heads, head_dim, FREAKY_KV_Q8_0);
+
+    repack_weights();
+    build_rope_table(active_ctx);
+    ensure_workspace(block_size, get_engine_threads(), active_ctx);
 
     std::memset(&info, 0, sizeof(info));
     info.arch = FREAKY_ARCH_BASIL_DUODIT;
@@ -737,235 +838,485 @@ void BasilEngine::compute_sigma_cond(float sigma, float* out_cond) const {
     }
 }
 
-void BasilEngine::apply_basil_rotary(float* qk, int seq, int pos_offset) const {
+void BasilEngine::repack_weights() {
+    auto try_repack = [](BasilWeight& w) {
+        w.repacked.data.reset();
+        w.repacked.nbytes = 0;
+        if (!w.data || w.rows <= 0 || w.cols <= 0 || (w.cols % 32) != 0) return;
+        if (w.type == GGML_TYPE_Q4_0) {
+            repack_q4_0_8x(w.data, w.rows, w.cols, w.repacked);
+        } else if (w.type == GGML_TYPE_Q8_0) {
+            repack_q8_0_8x(w.data, w.rows, w.cols, w.repacked);
+        }
+    };
+
+    try_repack(output_weight);
+    try_repack(loop_write_proj);
+    for (auto& L : layers) {
+        try_repack(L.attn_qkv);
+        try_repack(L.attn_out);
+        try_repack(L.mlp0);
+        try_repack(L.mlp2);
+    }
+}
+
+void BasilEngine::build_rope_table(int max_pos) {
+    if (max_pos <= 0) return;
     const int half = head_dim / 2;
-    for (int s = 0; s < seq; ++s) {
-        const float pos = static_cast<float>(pos_offset + s);
-        for (int h = 0; h < n_heads; ++h) {
-            float* vh = qk + (static_cast<size_t>(s) * n_heads + h) * head_dim;
-            for (int i = 0; i < half; ++i) {
-                float ang = pos * inv_freq[i];
-                float c = std::cos(ang);
-                float sn = std::sin(ang);
-                float x1 = vh[i];
-                float x2 = vh[i + half];
-                vh[i]        = x1 * c - x2 * sn;
-                vh[i + half] = x1 * sn + x2 * c;
-            }
+    rope_max_pos = max_pos;
+    rope_cos.resize(static_cast<size_t>(max_pos) * static_cast<size_t>(half));
+    rope_sin.resize(static_cast<size_t>(max_pos) * static_cast<size_t>(half));
+    const int n_threads = get_engine_threads();
+#if defined(_OPENMP)
+    #pragma omp parallel for schedule(static) num_threads(n_threads) if(max_pos >= 256)
+#endif
+    for (int pos = 0; pos < max_pos; ++pos) {
+        const float fpos = static_cast<float>(pos);
+        float* cr = rope_cos.data() + static_cast<size_t>(pos) * static_cast<size_t>(half);
+        float* sr = rope_sin.data() + static_cast<size_t>(pos) * static_cast<size_t>(half);
+        for (int i = 0; i < half; ++i) {
+            float ang = fpos * inv_freq[i];
+            cr[i] = std::cos(ang);
+            sr[i] = std::sin(ang);
+        }
+    }
+}
+
+void BasilEngine::ensure_workspace(int seq, int n_threads, int min_rope_pos) {
+    const int need_seq = std::max(seq, block_size);
+    const int nt = std::max(1, n_threads);
+
+    if (min_rope_pos > rope_max_pos) {
+        build_rope_table(min_rope_pos);
+    }
+
+    if (need_seq > ws_seq_cap) {
+        ws_seq_cap = need_seq;
+        const size_t s_dim  = static_cast<size_t>(ws_seq_cap) * static_cast<size_t>(dim);
+        const size_t s_mlp  = static_cast<size_t>(ws_seq_cap) * static_cast<size_t>(mlp_dim);
+        const size_t s_q8   = static_cast<size_t>(ws_seq_cap) * static_cast<size_t>(std::max(dim, mlp_dim) / 32);
+
+        ws_hidden.resize(s_dim);
+        ws_proj_v.resize(s_dim);
+        ws_norm.resize(s_dim);
+        ws_qkv.resize(static_cast<size_t>(ws_seq_cap) * 3 * static_cast<size_t>(dim));
+        ws_q.resize(s_dim);
+        ws_k.resize(s_dim);
+        ws_v.resize(s_dim);
+        ws_attn_out.resize(s_dim);
+        ws_proj_out.resize(s_dim);
+        ws_mlp_mid.resize(s_mlp);
+        ws_act_q8.resize(s_q8);
+    }
+
+    const size_t need_lmods = static_cast<size_t>(n_layers) * 6 * static_cast<size_t>(dim);
+    if (ws_layer_mods.size() < need_lmods) ws_layer_mods.resize(need_lmods);
+    const size_t need_fmod = 2 * static_cast<size_t>(dim);
+    if (ws_final_mod.size() < need_fmod) ws_final_mod.resize(need_fmod);
+
+    const size_t need_blk_dim = static_cast<size_t>(block_size) * static_cast<size_t>(dim);
+    if (ws_open_hidden.size() < need_blk_dim) ws_open_hidden.resize(need_blk_dim);
+    if (ws_latent_cur.size() < need_blk_dim)  ws_latent_cur.resize(need_blk_dim);
+    if (ws_latent_next.size() < need_blk_dim) ws_latent_next.resize(need_blk_dim);
+
+    const size_t need_open_logits = static_cast<size_t>(block_size) * static_cast<size_t>(vocab_size);
+    if (ws_open_logits.size() < need_open_logits) ws_open_logits.resize(need_open_logits);
+
+    const size_t score_stride = static_cast<size_t>(std::max(1, x0_kv.max_ctx + ws_seq_cap));
+    const size_t need_scores = static_cast<size_t>(nt) * score_stride;
+    if (ws_attn_scores.size() < need_scores) ws_attn_scores.resize(need_scores);
+
+    if (ws_schedule.capacity() < 128) ws_schedule.reserve(128);
+    if (ws_open_pos.capacity() < static_cast<size_t>(block_size)) ws_open_pos.reserve(static_cast<size_t>(block_size));
+    if (ws_drawn.size() < static_cast<size_t>(block_size))  ws_drawn.resize(static_cast<size_t>(block_size));
+    if (ws_scores.size() < static_cast<size_t>(block_size)) ws_scores.resize(static_cast<size_t>(block_size));
+    if (ws_penalty_ids.capacity() < 256) ws_penalty_ids.reserve(256);
+    if (ws_pen_stamp.size() < static_cast<size_t>(vocab_size)) ws_pen_stamp.assign(static_cast<size_t>(vocab_size), 0);
+
+    if (static_cast<int>(ws_sample_cands.size()) < nt) {
+        ws_sample_cands.resize(static_cast<size_t>(nt));
+        for (auto& v : ws_sample_cands) {
+            if (v.capacity() < 1024) v.reserve(1024);
         }
     }
 }
 
 void BasilEngine::run_backbone(
-    std::vector<float>& hidden,
+    float* hidden,
     int seq,
     int pos_offset,
     float sigma,
     int n_loops,
     bool collect_kv,
     const float* prev_latent,
-    std::vector<float>* out_latent,
+    float* out_latent,
     uint64_t& rng_state
 ) {
-    // Input-side LoopholeNorm: hidden += LayerNorm(prev_latent)
-    if (prev_latent && loophole && !loophole_norm.empty()) {
-        std::vector<float> lnorm(static_cast<size_t>(dim));
-        for (int s = 0; s < seq; ++s) {
-            layer_norm_no_bias(lnorm.data(), prev_latent + static_cast<size_t>(s) * dim, loophole_norm.data(), dim, 1e-5f);
-            float* hs = hidden.data() + static_cast<size_t>(s) * dim;
-            for (int d = 0; d < dim; ++d) hs[d] += lnorm[d];
-        }
-    }
+    const int n_threads = get_engine_threads();
+    ensure_workspace(seq, n_threads, pos_offset + seq);
 
     float base_cond[128];
     compute_sigma_cond(sigma, base_cond);
 
     // Build execution schedule: head [0..loop_start), body n_loops x [loop_start..loop_end), tail [loop_end..n_layers)
-    std::vector<std::pair<int, int>> schedule; // (layer_idx, loop_iter or -1)
-    for (int i = 0; i < loop_start; ++i) schedule.emplace_back(i, -1);
+    ws_schedule.clear();
+    for (int i = 0; i < loop_start; ++i) ws_schedule.emplace_back(i, -1);
     for (int it = 0; it < n_loops; ++it) {
-        for (int i = loop_start; i < loop_end; ++i) schedule.emplace_back(i, it);
+        for (int i = loop_start; i < loop_end; ++i) ws_schedule.emplace_back(i, it);
     }
-    for (int i = loop_end; i < n_layers; ++i) schedule.emplace_back(i, -1);
-
-    std::vector<float> proj_v; // precomputed loop_write.proj(write_src) once per forward!
-    std::vector<float> norm_buf(static_cast<size_t>(seq) * dim);
-    std::vector<float> qkv_buf(static_cast<size_t>(seq) * 3 * dim);
-    std::vector<float> q_buf(static_cast<size_t>(seq) * dim);
-    std::vector<float> k_buf(static_cast<size_t>(seq) * dim);
-    std::vector<float> v_buf(static_cast<size_t>(seq) * dim);
-    std::vector<float> attn_out(static_cast<size_t>(seq) * dim);
-    std::vector<float> proj_out(static_cast<size_t>(seq) * dim);
-    std::vector<float> mlp_mid(static_cast<size_t>(seq) * mlp_dim);
-    std::vector<float> mod(static_cast<size_t>(6) * dim);
+    for (int i = loop_end; i < n_layers; ++i) ws_schedule.emplace_back(i, -1);
+    const int n_steps = static_cast<int>(ws_schedule.size());
 
     const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(head_dim));
-    const int n_threads = get_engine_threads();
     const int past_len = x0_kv.used;
+    const int half_hd = head_dim / 2;
+    const int nb_dim = dim / 32;
+    const int nb_mlp = mlp_dim / 32;
+    const int six_dim = 6 * dim;
+    const int total_mod_rows = n_layers * six_dim;
+    const size_t score_stride = static_cast<size_t>(std::max(1, x0_kv.max_ctx + ws_seq_cap));
 
-    for (size_t step_idx = 0; step_idx < schedule.size(); ++step_idx) {
-        const int layer_idx = schedule[step_idx].first;
-        const int iter = schedule[step_idx].second;
-        const int kv_slot = static_cast<int>(step_idx);
+    const bool do_loophole = (prev_latent != nullptr && loophole && !loophole_norm.empty());
+    const bool lw_use_repacked = !loop_write_proj.repacked.empty();
+    const bool lw_need_q8 = lw_use_repacked || ggml_is_non_k_quant(loop_write_proj.type);
 
-        // DiagonalWrite at loop entry (layer_idx == loop_start)
-        if (iter >= 0 && layer_idx == loop_start) {
-            if (iter == 0) {
-                proj_v.resize(static_cast<size_t>(seq) * dim);
-                matmul_batch(loop_write_proj.data, loop_write_proj.type, hidden.data(), nullptr, proj_v.data(), seq, dim, dim);
-                if (loop_state_noise) {
-                    const float inv_sqrt_dim = 1.0f / std::sqrt(static_cast<float>(dim));
-                    for (float& hv : hidden) hv = rng_normal(rng_state) * inv_sqrt_dim;
-                }
-            }
-            for (int s = 0; s < seq; ++s) {
-                float* hs = hidden.data() + static_cast<size_t>(s) * dim;
-                const float* ps = proj_v.data() + static_cast<size_t>(s) * dim;
-                for (int d = 0; d < dim; ++d) {
-                    hs[d] = loop_alpha[d] * hs[d] + loop_delta[d] * ps[d];
-                }
-            }
-        }
-
-        const auto& L = layers[layer_idx];
-
-        // Compute 6 adaLN modulation vectors from base_cond (identical across all tokens in the block!)
-        for (int r = 0; r < 6 * dim; ++r) {
-            mod[r] = vec_dot_f32_f32(L.adaln_w.data() + static_cast<size_t>(r) * cond_dim, base_cond, cond_dim) + L.adaln_b[r];
-        }
-        const float* shift_msa = mod.data() + 0 * dim;
-        const float* scale_msa = mod.data() + 1 * dim;
-        const float* gate_msa  = mod.data() + 2 * dim;
-        const float* shift_mlp = mod.data() + 3 * dim;
-        const float* scale_mlp = mod.data() + 4 * dim;
-        const float* gate_mlp  = mod.data() + 5 * dim;
-
-        // 1. norm1 + modulate
-        for (int s = 0; s < seq; ++s) {
-            float* nb = norm_buf.data() + static_cast<size_t>(s) * dim;
-            layer_norm_no_bias(nb, hidden.data() + static_cast<size_t>(s) * dim, L.norm1.data(), dim, 1e-5f);
-            for (int d = 0; d < dim; ++d) nb[d] = nb[d] * (1.0f + scale_msa[d]) + shift_msa[d];
-        }
-
-        // 2. Fused QKV projection -> split Q, K, V
-        matmul_batch(L.attn_qkv.data, L.attn_qkv.type, norm_buf.data(), nullptr, qkv_buf.data(), seq, 3 * dim, dim);
-        for (int s = 0; s < seq; ++s) {
-            const float* src = qkv_buf.data() + static_cast<size_t>(s) * 3 * dim;
-            std::memcpy(q_buf.data() + static_cast<size_t>(s) * dim, src + 0 * dim, static_cast<size_t>(dim) * sizeof(float));
-            std::memcpy(k_buf.data() + static_cast<size_t>(s) * dim, src + 1 * dim, static_cast<size_t>(dim) * sizeof(float));
-            std::memcpy(v_buf.data() + static_cast<size_t>(s) * dim, src + 2 * dim, static_cast<size_t>(dim) * sizeof(float));
-        }
-
-        apply_basil_rotary(q_buf.data(), seq, pos_offset);
-        apply_basil_rotary(k_buf.data(), seq, pos_offset);
-
-        // If extending clean-stream x0 cache, store new K/V into x0_kv
-        if (collect_kv) {
-            for (int s = 0; s < seq; ++s) {
-                x0_kv.store(kv_slot, pos_offset + s,
-                            k_buf.data() + static_cast<size_t>(s) * dim,
-                            v_buf.data() + static_cast<size_t>(s) * dim);
-            }
-        }
-
-        // 3. Multi-head attention over [0 .. past_len) (clean x0_kv) + current `seq` tokens
+    // SINGLE persistent OpenMP parallel region across all 29 logical schedule steps + FinalNorm!
 #if defined(_OPENMP)
-        #pragma omp parallel for collapse(2) schedule(static) num_threads(n_threads)
+    #pragma omp parallel num_threads(n_threads)
 #endif
-        for (int s = 0; s < seq; ++s) {
-            for (int h = 0; h < n_heads; ++h) {
-                const float* qh = q_buf.data() + (static_cast<size_t>(s) * n_heads + h) * head_dim;
-                float* oh = attn_out.data() + (static_cast<size_t>(s) * n_heads + h) * head_dim;
-                std::memset(oh, 0, static_cast<size_t>(head_dim) * sizeof(float));
+    {
+#if defined(_OPENMP)
+        const int tid  = omp_get_thread_num();
+        const int nthr = omp_get_num_threads();
+#else
+        const int tid  = 0;
+        const int nthr = 1;
+#endif
+        int s0, s1, dr0, dr1, qr0, qr1, mr0, mr1, sh0, sh1, mod0, mod1, fm0, fm1;
+        split_range(seq, tid, nthr, s0, s1);
+        split_rows_aligned(dim, 8, tid, nthr, dr0, dr1);
+        split_rows_aligned(3 * dim, 8, tid, nthr, qr0, qr1);
+        split_rows_aligned(mlp_dim, 32, tid, nthr, mr0, mr1);
+        split_range(seq * n_heads, tid, nthr, sh0, sh1);
+        split_range(total_mod_rows, tid, nthr, mod0, mod1);
+        split_range(2 * dim, tid, nthr, fm0, fm1);
+
+        const int dr1_c = std::min(dr1, dim);
+        const int qr1_c = std::min(qr1, 3 * dim);
+        const int mr1_c = std::min(mr1, mlp_dim);
+        float* my_scores = ws_attn_scores.data() + static_cast<size_t>(tid) * score_stride;
+
+        // 0a. Input-side LoopholeNorm: hidden += LayerNorm(prev_latent)
+        if (do_loophole) {
+            for (int s = s0; s < s1; ++s) {
+                float* nb = ws_norm.data() + static_cast<size_t>(s) * dim;
+                layer_norm_no_bias(nb, prev_latent + static_cast<size_t>(s) * dim, loophole_norm.data(), dim, 1e-5f);
+                vec_add_inplace_f32(hidden + static_cast<size_t>(s) * dim, nb, dim);
+            }
+        }
+
+        // 0b. Precompute adaLN modulation ONCE for all n_layers (14) unique physical layers in parallel!
+        if (mod0 < mod1) {
+            int l = mod0 / six_dim;
+            int r = mod0 - l * six_dim;
+            for (int idx = mod0; idx < mod1; ++idx) {
+                const auto& L = layers[l];
+                ws_layer_mods[idx] = vec_dot_f32_f32(L.adaln_w.data() + static_cast<size_t>(r) * cond_dim, base_cond, cond_dim) + L.adaln_b[r];
+                if (++r == six_dim) { r = 0; ++l; }
+            }
+        }
+        if (!collect_kv) {
+            for (int r = fm0; r < fm1; ++r) {
+                ws_final_mod[r] = vec_dot_f32_f32(final_adaln_w.data() + static_cast<size_t>(r) * cond_dim, base_cond, cond_dim) + final_adaln_b[r];
+            }
+        }
+
+#if defined(_OPENMP)
+        #pragma omp barrier
+#endif
+
+        for (int step_idx = 0; step_idx < n_steps; ++step_idx) {
+            const int layer_idx = ws_schedule[step_idx].first;
+            const int iter = ws_schedule[step_idx].second;
+            const int kv_slot = step_idx;
+
+            // DiagonalWrite at loop entry (layer_idx == loop_start)
+            if (iter >= 0 && layer_idx == loop_start) {
+                if (iter == 0) {
+                    if (lw_need_q8) {
+                        for (int s = s0; s < s1; ++s) {
+                            quantize_act_q8(hidden + static_cast<size_t>(s) * dim,
+                                            ws_act_q8.data() + static_cast<size_t>(s) * nb_dim, dim);
+                        }
+#if defined(_OPENMP)
+                        #pragma omp barrier
+#endif
+                    }
+                    if (dr0 < dim) {
+                        if (lw_use_repacked) {
+                            matmul_repacked_range(loop_write_proj.repacked, ws_act_q8.data(), nullptr,
+                                                  ws_proj_v.data(), seq, dr0, dr1);
+                        } else {
+                            matmul_batch_rows_range(loop_write_proj.data, loop_write_proj.type, hidden,
+                                                    lw_need_q8 ? ws_act_q8.data() : nullptr, nullptr,
+                                                    nullptr, ws_proj_v.data(), seq, dim, dim, dr0, dr1_c);
+                        }
+                    }
+#if defined(_OPENMP)
+                    #pragma omp barrier
+#endif
+                    if (loop_state_noise) {
+#if defined(_OPENMP)
+                        #pragma omp single
+#endif
+                        {
+                            const float inv_sqrt_dim = 1.0f / std::sqrt(static_cast<float>(dim));
+                            const size_t total = static_cast<size_t>(seq) * static_cast<size_t>(dim);
+                            for (size_t i = 0; i < total; ++i) {
+                                hidden[i] = rng_normal(rng_state) * inv_sqrt_dim;
+                            }
+                        }
+                    }
+                }
+                for (int s = s0; s < s1; ++s) {
+                    vec_diag_write_f32(hidden + static_cast<size_t>(s) * dim,
+                                       loop_alpha.data(), loop_delta.data(),
+                                       ws_proj_v.data() + static_cast<size_t>(s) * dim, dim);
+                }
+                // No barrier needed: norm1 reads the exact same [s0, s1) tokens!
+            }
+
+            const auto& L = layers[layer_idx];
+            const float* mod = ws_layer_mods.data() + static_cast<size_t>(layer_idx) * six_dim;
+            const float* shift_msa = mod + 0 * dim;
+            const float* scale_msa = mod + 1 * dim;
+            const float* gate_msa  = mod + 2 * dim;
+            const float* shift_mlp = mod + 3 * dim;
+            const float* scale_mlp = mod + 4 * dim;
+            const float* gate_mlp  = mod + 5 * dim;
+
+            const bool qkv_use_repacked = !L.attn_qkv.repacked.empty();
+            const bool qkv_need_q8 = qkv_use_repacked || ggml_is_non_k_quant(L.attn_qkv.type);
+
+            // 1. Parallel AVX2 norm1 + adaLN modulate + quantize_act_q8
+            for (int s = s0; s < s1; ++s) {
+                float* nb = ws_norm.data() + static_cast<size_t>(s) * dim;
+                layer_norm_no_bias(nb, hidden + static_cast<size_t>(s) * dim, L.norm1.data(), dim, 1e-5f);
+                vec_modulate_f32(nb, nb, scale_msa, shift_msa, dim);
+                if (qkv_need_q8) {
+                    quantize_act_q8(nb, ws_act_q8.data() + static_cast<size_t>(s) * nb_dim, dim);
+                }
+            }
+#if defined(_OPENMP)
+            #pragma omp barrier
+#endif
+
+            // 2. Parallel repacked QKV projection
+            if (qr0 < 3 * dim) {
+                if (qkv_use_repacked) {
+                    matmul_repacked_range(L.attn_qkv.repacked, ws_act_q8.data(), nullptr,
+                                          ws_qkv.data(), seq, qr0, qr1);
+                } else {
+                    matmul_batch_rows_range(L.attn_qkv.data, L.attn_qkv.type, ws_norm.data(),
+                                            qkv_need_q8 ? ws_act_q8.data() : nullptr, nullptr,
+                                            nullptr, ws_qkv.data(), seq, 3 * dim, dim, qr0, qr1_c);
+                }
+            }
+#if defined(_OPENMP)
+            #pragma omp barrier
+#endif
+
+            // 3. Parallel Q/K/V split + cached AVX2 RoPE + optional KV store
+            for (int s = s0; s < s1; ++s) {
+                const float* src = ws_qkv.data() + static_cast<size_t>(s) * 3 * dim;
+                float* qs = ws_q.data() + static_cast<size_t>(s) * dim;
+                float* ks = ws_k.data() + static_cast<size_t>(s) * dim;
+                float* vs = ws_v.data() + static_cast<size_t>(s) * dim;
+                std::memcpy(qs, src + 0 * dim, static_cast<size_t>(dim) * sizeof(float));
+                std::memcpy(ks, src + 1 * dim, static_cast<size_t>(dim) * sizeof(float));
+                std::memcpy(vs, src + 2 * dim, static_cast<size_t>(dim) * sizeof(float));
+
+                const int pos = pos_offset + s;
+                const float* cos_r = rope_cos.data() + static_cast<size_t>(pos) * half_hd;
+                const float* sin_r = rope_sin.data() + static_cast<size_t>(pos) * half_hd;
+                apply_rope_cached(qs, n_heads, head_dim, head_dim, cos_r, sin_r, false);
+                apply_rope_cached(ks, n_heads, head_dim, head_dim, cos_r, sin_r, false);
+
+                if (collect_kv) {
+                    x0_kv.store(kv_slot, pos, ks, vs);
+                }
+            }
+#if defined(_OPENMP)
+            #pragma omp barrier
+#endif
+
+            // 4. Parallel 2-pass fast-exp AVX2 attention over [0..past_len) + [0..seq)
+            for (int sh = sh0; sh < sh1; ++sh) {
+                const int s = sh / n_heads;
+                const int h = sh - s * n_heads;
+                const float* qh = ws_q.data() + static_cast<size_t>(sh) * head_dim;
+                float* oh = ws_attn_out.data() + static_cast<size_t>(sh) * head_dim;
 
                 const int q_block = (pos_offset + s) / block_size;
-                float max_score = -1e30f;
-                float sum_exp = 0.0f;
+                const int max_t_pos = (q_block + 1) * block_size;
+                const int n_past = collect_kv ? std::min(past_len, max_t_pos) : past_len;
+                const int n_cur  = collect_kv ? std::max(0, std::min(seq, max_t_pos - pos_offset)) : seq;
+                const int total_k = n_past + n_cur;
 
-                // Cached clean stream [0 .. past_len)
-                for (int t = 0; t < past_len; ++t) {
-                    if (collect_kv && (t / block_size) > q_block) break;
-                    float sc = x0_kv.dot_k(kv_slot, t, h, qh) * inv_sqrt_d;
-                    if (sc > max_score) {
-                        float corr = std::exp(max_score - sc);
-                        for (int d = 0; d < head_dim; ++d) oh[d] *= corr;
-                        sum_exp *= corr;
-                        max_score = sc;
-                    }
-                    float w = std::exp(sc - max_score);
-                    sum_exp += w;
-                    x0_kv.accum_v(kv_slot, t, h, w, oh);
+                for (int t = 0; t < n_past; ++t) {
+                    my_scores[t] = x0_kv.dot_k(kv_slot, t, h, qh) * inv_sqrt_d;
+                }
+                for (int t = 0; t < n_cur; ++t) {
+                    const float* kh = ws_k.data() + (static_cast<size_t>(t) * n_heads + h) * head_dim;
+                    my_scores[n_past + t] = vec_dot_f32_f32(qh, kh, head_dim) * inv_sqrt_d;
                 }
 
-                // Current tokens [0 .. seq)
-                for (int t = 0; t < seq; ++t) {
-                    if (collect_kv && ((pos_offset + t) / block_size) > q_block) continue;
-                    const float* kh = k_buf.data() + (static_cast<size_t>(t) * n_heads + h) * head_dim;
-                    const float* vh = v_buf.data() + (static_cast<size_t>(t) * n_heads + h) * head_dim;
-                    float sc = vec_dot_f32_f32(qh, kh, head_dim) * inv_sqrt_d;
-                    if (sc > max_score) {
-                        float corr = std::exp(max_score - sc);
-                        for (int d = 0; d < head_dim; ++d) oh[d] *= corr;
-                        sum_exp *= corr;
-                        max_score = sc;
-                    }
-                    float w = std::exp(sc - max_score);
-                    sum_exp += w;
-                    for (int d = 0; d < head_dim; ++d) oh[d] += w * vh[d];
-                }
+                softmax_inplace(my_scores, total_k);
 
-                const float inv_sum = 1.0f / (sum_exp > 0.0f ? sum_exp : 1.0f);
-                for (int d = 0; d < head_dim; ++d) oh[d] *= inv_sum;
+                std::memset(oh, 0, static_cast<size_t>(head_dim) * sizeof(float));
+                for (int t = 0; t < n_past; ++t) {
+                    const float w = my_scores[t];
+                    if (w > 1e-9f) x0_kv.accum_v(kv_slot, t, h, w, oh);
+                }
+                for (int t = 0; t < n_cur; ++t) {
+                    const float w = my_scores[n_past + t];
+                    if (w > 1e-9f) {
+                        const float* vh = ws_v.data() + (static_cast<size_t>(t) * n_heads + h) * head_dim;
+                        vec_axpy_f32(oh, w, vh, head_dim);
+                    }
+                }
+            }
+#if defined(_OPENMP)
+            #pragma omp barrier
+#endif
+
+            // 5. Parallel quantize_act_q8 + repacked attn_out GEMM + fused gated residual add
+            const bool ao_use_repacked = !L.attn_out.repacked.empty();
+            const bool ao_need_q8 = ao_use_repacked || ggml_is_non_k_quant(L.attn_out.type);
+            if (ao_need_q8) {
+                for (int s = s0; s < s1; ++s) {
+                    quantize_act_q8(ws_attn_out.data() + static_cast<size_t>(s) * dim,
+                                    ws_act_q8.data() + static_cast<size_t>(s) * nb_dim, dim);
+                }
+#if defined(_OPENMP)
+                #pragma omp barrier
+#endif
+            }
+            if (dr0 < dim) {
+                if (ao_use_repacked) {
+                    matmul_repacked_range(L.attn_out.repacked, ws_act_q8.data(), nullptr,
+                                          ws_proj_out.data(), seq, dr0, dr1);
+                } else {
+                    matmul_batch_rows_range(L.attn_out.data, L.attn_out.type, ws_attn_out.data(),
+                                            ao_need_q8 ? ws_act_q8.data() : nullptr, nullptr,
+                                            nullptr, ws_proj_out.data(), seq, dim, dim, dr0, dr1_c);
+                }
+                const int dlen = dr1_c - dr0;
+                for (int s = 0; s < seq; ++s) {
+                    vec_gated_residual_f32(hidden + static_cast<size_t>(s) * dim + dr0,
+                                           gate_msa + dr0,
+                                           ws_proj_out.data() + static_cast<size_t>(s) * dim + dr0, dlen);
+                }
+            }
+#if defined(_OPENMP)
+            #pragma omp barrier
+#endif
+
+            // 6. Parallel AVX2 norm2 + adaLN modulate + quantize_act_q8
+            const bool m0_use_repacked = !L.mlp0.repacked.empty();
+            const bool m0_need_q8 = m0_use_repacked || ggml_is_non_k_quant(L.mlp0.type);
+            for (int s = s0; s < s1; ++s) {
+                float* nb = ws_norm.data() + static_cast<size_t>(s) * dim;
+                layer_norm_no_bias(nb, hidden + static_cast<size_t>(s) * dim, L.norm2.data(), dim, 1e-5f);
+                vec_modulate_f32(nb, nb, scale_mlp, shift_mlp, dim);
+                if (m0_need_q8) {
+                    quantize_act_q8(nb, ws_act_q8.data() + static_cast<size_t>(s) * nb_dim, dim);
+                }
+            }
+#if defined(_OPENMP)
+            #pragma omp barrier
+#endif
+
+            // 7. Parallel repacked mlp0 GEMM + fused AVX2 gelu_tanh
+            if (mr0 < mlp_dim) {
+                if (m0_use_repacked) {
+                    matmul_repacked_range(L.mlp0.repacked, ws_act_q8.data(), L.mlp0_bias.data(),
+                                          ws_mlp_mid.data(), seq, mr0, mr1);
+                } else {
+                    matmul_batch_rows_range(L.mlp0.data, L.mlp0.type, ws_norm.data(),
+                                            m0_need_q8 ? ws_act_q8.data() : nullptr, nullptr,
+                                            L.mlp0_bias.data(), ws_mlp_mid.data(), seq, mlp_dim, dim, mr0, mr1_c);
+                }
+                const int mlen = mr1_c - mr0;
+                for (int s = 0; s < seq; ++s) {
+                    gelu_tanh(ws_mlp_mid.data() + static_cast<size_t>(s) * mlp_dim + mr0, mlen);
+                }
+            }
+#if defined(_OPENMP)
+            #pragma omp barrier
+#endif
+
+            // 8. Parallel quantize_act_q8 -> repacked mlp2 GEMM + fused gated residual add
+            const bool m2_use_repacked = !L.mlp2.repacked.empty();
+            const bool m2_need_q8 = m2_use_repacked || ggml_is_non_k_quant(L.mlp2.type);
+            if (m2_need_q8) {
+                if (mr0 < mlp_dim) {
+                    const int mlen = mr1_c - mr0;
+                    const int b_off = mr0 / 32;
+                    for (int s = 0; s < seq; ++s) {
+                        quantize_act_q8(ws_mlp_mid.data() + static_cast<size_t>(s) * mlp_dim + mr0,
+                                        ws_act_q8.data() + static_cast<size_t>(s) * nb_mlp + b_off, mlen);
+                    }
+                }
+#if defined(_OPENMP)
+                #pragma omp barrier
+#endif
+            }
+            if (dr0 < dim) {
+                if (m2_use_repacked) {
+                    matmul_repacked_range(L.mlp2.repacked, ws_act_q8.data(), L.mlp2_bias.data(),
+                                          ws_proj_out.data(), seq, dr0, dr1);
+                } else {
+                    matmul_batch_rows_range(L.mlp2.data, L.mlp2.type, ws_mlp_mid.data(),
+                                            m2_need_q8 ? ws_act_q8.data() : nullptr, nullptr,
+                                            L.mlp2_bias.data(), ws_proj_out.data(), seq, dim, mlp_dim, dr0, dr1_c);
+                }
+                const int dlen = dr1_c - dr0;
+                for (int s = 0; s < seq; ++s) {
+                    vec_gated_residual_f32(hidden + static_cast<size_t>(s) * dim + dr0,
+                                           gate_mlp + dr0,
+                                           ws_proj_out.data() + static_cast<size_t>(s) * dim + dr0, dlen);
+                }
+            }
+#if defined(_OPENMP)
+            #pragma omp barrier
+#endif
+        }
+
+        // Save pre-final-norm latent for LDDM loopholing before FinalNorm!
+        if (out_latent) {
+            for (int s = s0; s < s1; ++s) {
+                std::memcpy(out_latent + static_cast<size_t>(s) * dim,
+                            hidden + static_cast<size_t>(s) * dim,
+                            static_cast<size_t>(dim) * sizeof(float));
             }
         }
 
-        // 4. Attention output projection + gated residual
-        matmul_batch(L.attn_out.data, L.attn_out.type, attn_out.data(), nullptr, proj_out.data(), seq, dim, dim);
-        for (int s = 0; s < seq; ++s) {
-            float* hs = hidden.data() + static_cast<size_t>(s) * dim;
-            const float* po = proj_out.data() + static_cast<size_t>(s) * dim;
-            for (int d = 0; d < dim; ++d) hs[d] += gate_msa[d] * po[d];
-        }
-
-        // 5. norm2 + modulate -> GELU-tanh MLP -> gated residual
-        for (int s = 0; s < seq; ++s) {
-            float* nb = norm_buf.data() + static_cast<size_t>(s) * dim;
-            layer_norm_no_bias(nb, hidden.data() + static_cast<size_t>(s) * dim, L.norm2.data(), dim, 1e-5f);
-            for (int d = 0; d < dim; ++d) nb[d] = nb[d] * (1.0f + scale_mlp[d]) + shift_mlp[d];
-        }
-        matmul_batch(L.mlp0.data, L.mlp0.type, norm_buf.data(), L.mlp0_bias.data(), mlp_mid.data(), seq, mlp_dim, dim);
-        gelu_tanh(mlp_mid.data(), seq * mlp_dim);
-        matmul_batch(L.mlp2.data, L.mlp2.type, mlp_mid.data(), L.mlp2_bias.data(), proj_out.data(), seq, dim, mlp_dim);
-        for (int s = 0; s < seq; ++s) {
-            float* hs = hidden.data() + static_cast<size_t>(s) * dim;
-            const float* po = proj_out.data() + static_cast<size_t>(s) * dim;
-            for (int d = 0; d < dim; ++d) hs[d] += gate_mlp[d] * po[d];
+        // Parallel FinalNorm + adaLN modulation when !collect_kv
+        if (!collect_kv) {
+            const float* fshift = ws_final_mod.data();
+            const float* fscale = ws_final_mod.data() + dim;
+            for (int s = s0; s < s1; ++s) {
+                float* hs = hidden + static_cast<size_t>(s) * dim;
+                float* nb = ws_norm.data() + static_cast<size_t>(s) * dim;
+                layer_norm_no_bias(nb, hs, final_norm_w.data(), dim, 1e-5f);
+                vec_modulate_f32(hs, nb, fscale, fshift, dim);
+            }
         }
     }
 
     if (collect_kv) {
         x0_kv.used = std::max(x0_kv.used, pos_offset + seq);
-    }
-
-    // Save pre-final-norm latent for LDDM loopholing before FinalNorm!
-    if (out_latent) {
-        *out_latent = hidden;
-    }
-
-    // FinalNorm + adaLN modulation
-    if (!collect_kv) {
-        std::vector<float> fmod(static_cast<size_t>(2) * dim);
-        for (int r = 0; r < 2 * dim; ++r) {
-            fmod[r] = vec_dot_f32_f32(final_adaln_w.data() + static_cast<size_t>(r) * cond_dim, base_cond, cond_dim) + final_adaln_b[r];
-        }
-        const float* fshift = fmod.data();
-        const float* fscale = fmod.data() + dim;
-        for (int s = 0; s < seq; ++s) {
-            float* hs = hidden.data() + static_cast<size_t>(s) * dim;
-            std::vector<float> tmp(static_cast<size_t>(dim));
-            layer_norm_no_bias(tmp.data(), hs, final_norm_w.data(), dim, 1e-5f);
-            for (int d = 0; d < dim; ++d) hs[d] = tmp[d] * (1.0f + fscale[d]) + fshift[d];
-        }
     }
 }
 
@@ -1013,36 +1364,60 @@ int32_t BasilEngine::generate(
     const int budget = std::min(max_new, x0_kv.max_ctx - p_len);
     if (budget <= 0) return 0;
 
+    const int n_threads = get_engine_threads();
+    ensure_workspace(std::max(p_len, block_size), n_threads, std::max(x0_kv.max_ctx, p_len + budget + block_size));
+
     uint64_t rng = params.seed ? params.seed
                  : static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+
+    const size_t emb_stride = ggml_row_bytes(tok_embeddings.type, static_cast<size_t>(dim));
+    const int nb_dim = dim / 32;
+    const bool lm_use_repacked = !output_weight.repacked.empty();
+    const bool lm_need_q8 = lm_use_repacked || ggml_is_non_k_quant(output_weight.type);
+
+    auto embed_tokens = [&](const int32_t* toks, int count, float* dst) {
+        for (int i = 0; i < count; ++i) {
+            int32_t tid = std::max(0, std::min(vocab_size - 1, toks[i]));
+            dequantize_row(static_cast<const uint8_t*>(tok_embeddings.data) + static_cast<size_t>(tid) * emb_stride,
+                           tok_embeddings.type, dst + static_cast<size_t>(i) * dim, dim);
+        }
+    };
+
+    auto is_stop_id = [&](int32_t tid) -> bool {
+        if (tid == stop_token_id || tid == info.eos_token_id) return true;
+        for (int s = 0; s < params.n_stop_tokens && s < 8; ++s) {
+            if (tid == params.stop_tokens[s]) return true;
+        }
+        return false;
+    };
 
     // 1. Prefill clean prompt prefix into X0KVCache
     auto t0 = std::chrono::steady_clock::now();
     {
-        std::vector<float> hidden(static_cast<size_t>(p_len) * dim);
-        const size_t emb_stride = ggml_row_bytes(tok_embeddings.type, static_cast<size_t>(dim));
-        for (int i = 0; i < p_len; ++i) {
-            int32_t tid = std::max(0, std::min(vocab_size - 1, x0[i]));
-            dequantize_row(static_cast<const uint8_t*>(tok_embeddings.data) + static_cast<size_t>(tid) * emb_stride,
-                           tok_embeddings.type, hidden.data() + static_cast<size_t>(i) * dim, dim);
-        }
-        run_backbone(hidden, p_len, 0, 0.0f, n_loops, true, nullptr, nullptr, rng);
+        embed_tokens(x0.data(), p_len, ws_hidden.data());
+        run_backbone(ws_hidden.data(), p_len, 0, 0.0f, n_loops, true, nullptr, nullptr, rng);
         st.forward_passes++;
     }
     auto t1 = std::chrono::steady_clock::now();
     st.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
-    // Confidence threshold for fast multi-token parallel commit
+    // Calibrated pure confidence-gated parallel commit schedule (no forced low-confidence commits)
     float conf_thresh = params.basil_conf_thresh;
     int max_commit_per_step = 1;
+    float second_thresh = 2.0f;
     if (params.basil_mode == FREAKY_BASIL_MODE_FAST) {
-        if (conf_thresh <= 0.0f) conf_thresh = 0.86f;
-        max_commit_per_step = 6;
+        if (conf_thresh <= 0.0f) {
+            conf_thresh = 0.48f;
+            second_thresh = 0.34f;
+        } else {
+            second_thresh = conf_thresh;
+        }
+        max_commit_per_step = 8;
     } else if (params.basil_mode == FREAKY_BASIL_MODE_BALANCED) {
-        if (conf_thresh <= 0.0f) conf_thresh = 0.94f;
-        max_commit_per_step = 3;
+        if (conf_thresh <= 0.0f) conf_thresh = 0.72f;
+        max_commit_per_step = 4;
     } else {
-        conf_thresh = 2.0f; // Stepwise: strictly 1 token per step
+        conf_thresh = 2.0f; // Stepwise: exact 1 token per step
         max_commit_per_step = 1;
     }
 
@@ -1053,11 +1428,20 @@ int32_t BasilEngine::generate(
         alphas[s] = noise_eps + (1.0f - noise_eps) * (1.0f - t);
     }
 
+    // Preallocate per-block arrays ONCE outside the loop (zero per-step allocations)
+    std::vector<int32_t> xt(static_cast<size_t>(block_size));
+    std::vector<int32_t> preview_xt(static_cast<size_t>(block_size));
+    std::vector<float> conf(static_cast<size_t>(block_size), 0.0f);
+    std::vector<uint8_t> frozen(static_cast<size_t>(block_size), 0);
+    std::vector<int32_t> committed_tokens;
+    committed_tokens.reserve(static_cast<size_t>(budget) + static_cast<size_t>(block_size));
+
     auto td0 = std::chrono::steady_clock::now();
     const int n_gen_blocks = (budget + block_size - 1) / block_size;
-    std::vector<float> open_hidden;
-    std::vector<float> open_logits;
-    const size_t emb_stride = ggml_row_bytes(tok_embeddings.type, static_cast<size_t>(dim));
+    const bool use_sampling = (params.temperature > 1e-4f);
+    const float inv_t = use_sampling ? (1.0f / params.temperature) : 1.0f;
+    const float top_p = (params.top_p > 0.0f && params.top_p <= 1.0f) ? params.top_p : 0.95f;
+    const bool use_rep_pen = (params.repeat_penalty > 1.0f);
 
     bool hit_stop = false;
     bool aborted = false;
@@ -1066,103 +1450,274 @@ int32_t BasilEngine::generate(
         const int lo = p_len + b * block_size;
         if (lo + block_size > x0_kv.max_ctx) break;
 
-        // Initialize 32-token noisy block with uniform random token IDs
-        std::vector<int32_t> xt(static_cast<size_t>(block_size));
-        std::vector<int32_t> preview_xt(static_cast<size_t>(block_size));
-        std::vector<float> conf(static_cast<size_t>(block_size), 0.0f);
-        std::vector<uint8_t> frozen(static_cast<size_t>(block_size), 0);
+        // Initialize noisy block with uniform random token IDs
+        std::fill(conf.begin(), conf.end(), 0.0f);
+        std::fill(frozen.begin(), frozen.end(), static_cast<uint8_t>(0));
         for (int i = 0; i < block_size; ++i) {
             xt[i] = static_cast<int32_t>(xorshift64(rng) % static_cast<uint64_t>(vocab_size));
             preview_xt[i] = xt[i];
         }
 
-        std::vector<float> latent_cur;
         bool has_latent = false;
         int n_open = block_size;
-        int step = 0;
+        int committed_total = 0;
 
         while (n_open > 0) {
-            const int sched_idx = std::min(step, block_size);
+            const int sched_idx = std::min(committed_total, block_size);
             const float sigma = -std::log(std::max(alphas[sched_idx], 1e-12f));
 
-            // Embed current noisy block
-            std::vector<float> hidden(static_cast<size_t>(block_size) * dim);
-            for (int i = 0; i < block_size; ++i) {
-                int32_t tid = std::max(0, std::min(vocab_size - 1, xt[i]));
-                dequantize_row(static_cast<const uint8_t*>(tok_embeddings.data) + static_cast<size_t>(tid) * emb_stride,
-                               tok_embeddings.type, hidden.data() + static_cast<size_t>(i) * dim, dim);
-            }
+            // Embed current noisy block into preallocated ws_hidden
+            embed_tokens(xt.data(), block_size, ws_hidden.data());
 
-            std::vector<float> latent_next;
-            run_backbone(hidden, block_size, lo, sigma, n_loops, false,
-                         has_latent ? latent_cur.data() : nullptr, &latent_next, rng);
-            latent_cur = std::move(latent_next);
+            run_backbone(ws_hidden.data(), block_size, lo, sigma, n_loops, false,
+                         has_latent ? ws_latent_cur.data() : nullptr, ws_latent_next.data(), rng);
+            std::swap(ws_latent_cur, ws_latent_next);
             has_latent = true;
             st.forward_passes++;
 
-            // Gather open (unfrozen) hidden states and run ONE batched lm_head projection!
-            // Streams output.weight ONCE per step instead of N_open times (huge Zen3 DRAM speedup!)
-            std::vector<int> open_pos;
-            open_pos.reserve(static_cast<size_t>(n_open));
-            for (int p = 0; p < block_size; ++p) if (!frozen[p]) open_pos.push_back(p);
-
-            open_hidden.resize(open_pos.size() * static_cast<size_t>(dim));
-            for (size_t oi = 0; oi < open_pos.size(); ++oi) {
-                std::memcpy(open_hidden.data() + oi * dim,
-                            hidden.data() + static_cast<size_t>(open_pos[oi]) * dim,
-                            static_cast<size_t>(dim) * sizeof(float));
+            // Gather open (unfrozen) positions into preallocated ws_open_pos
+            ws_open_pos.clear();
+            for (int p = 0; p < block_size; ++p) {
+                if (!frozen[p]) ws_open_pos.push_back(p);
             }
-            open_logits.resize(open_pos.size() * static_cast<size_t>(vocab_size));
-            matmul_batch(output_weight.data, output_weight.type, open_hidden.data(), nullptr,
-                         open_logits.data(), static_cast<int>(open_pos.size()), vocab_size, dim);
+            const int m_open = static_cast<int>(ws_open_pos.size());
 
-            std::vector<int32_t> drawn(static_cast<size_t>(block_size), 0);
-            std::vector<float> scores(static_cast<size_t>(block_size), -1.0f);
+            // Build deduplicated repeat-penalty token list (recent committed + frozen in current block)
+            ws_penalty_ids.clear();
+            if (use_rep_pen) {
+                if (++pen_epoch == 0) {
+                    std::fill(ws_pen_stamp.begin(), ws_pen_stamp.end(), 0u);
+                    pen_epoch = 1;
+                }
+                auto add_pen = [&](int32_t tid) {
+                    if (tid < 0 || tid >= vocab_size || tid == pad_token_id || is_stop_id(tid)) return;
+                    if (ws_pen_stamp[tid] != pen_epoch) {
+                        ws_pen_stamp[tid] = pen_epoch;
+                        ws_penalty_ids.push_back(tid);
+                    }
+                };
+                const size_t pen_start = committed_tokens.size() > 128 ? (committed_tokens.size() - 128) : 0;
+                for (size_t i = pen_start; i < committed_tokens.size(); ++i) add_pen(committed_tokens[i]);
+                for (int p = 0; p < block_size; ++p) {
+                    if (frozen[p]) add_pen(xt[p]);
+                }
+            }
 
-            const int n_threads = get_engine_threads();
+            const uint64_t step_seed = xorshift64(rng);
+
+            // Single parallel region: gather + quantize open_hidden -> repacked lm_head GEMM -> repeat_penalty + AVX2 argmax / thresholded softmax / sampling!
 #if defined(_OPENMP)
-            #pragma omp parallel for schedule(static) num_threads(n_threads) if(open_pos.size() >= 4)
+            #pragma omp parallel num_threads(n_threads)
 #endif
-            for (size_t oi = 0; oi < open_pos.size(); ++oi) {
-                const int p = open_pos[oi];
-                const float* lv = open_logits.data() + oi * static_cast<size_t>(vocab_size);
-                float mx = lv[0];
-                int32_t best = 0;
-                for (int32_t v = 1; v < vocab_size; ++v) {
-                    if (lv[v] > mx) { mx = lv[v]; best = v; }
+            {
+#if defined(_OPENMP)
+                const int tid  = omp_get_thread_num();
+                const int nthr = omp_get_num_threads();
+#else
+                const int tid  = 0;
+                const int nthr = 1;
+#endif
+                int o0, o1, vr0, vr1;
+                split_range(m_open, tid, nthr, o0, o1);
+                split_rows_aligned(vocab_size, 8, tid, nthr, vr0, vr1);
+
+                for (int oi = o0; oi < o1; ++oi) {
+                    const int p = ws_open_pos[oi];
+                    float* dst = ws_open_hidden.data() + static_cast<size_t>(oi) * dim;
+                    std::memcpy(dst, ws_hidden.data() + static_cast<size_t>(p) * dim,
+                                static_cast<size_t>(dim) * sizeof(float));
+                    if (lm_need_q8) {
+                        quantize_act_q8(dst, ws_act_q8.data() + static_cast<size_t>(oi) * nb_dim, dim);
+                    }
                 }
-                double sum_e = 0.0;
-                for (int32_t v = 0; v < vocab_size; ++v) {
-                    sum_e += std::exp(static_cast<double>(lv[v] - mx));
+#if defined(_OPENMP)
+                #pragma omp barrier
+#endif
+
+                if (vr0 < vocab_size) {
+                    if (lm_use_repacked) {
+                        matmul_repacked_range(output_weight.repacked, ws_act_q8.data(), nullptr,
+                                              ws_open_logits.data(), m_open, vr0, vr1);
+                    } else {
+                        matmul_batch_rows_range(output_weight.data, output_weight.type, ws_open_hidden.data(),
+                                                lm_need_q8 ? ws_act_q8.data() : nullptr, nullptr,
+                                                nullptr, ws_open_logits.data(), m_open, vocab_size, dim,
+                                                vr0, std::min(vr1, vocab_size));
+                    }
                 }
-                float prob = static_cast<float>(1.0 / (sum_e > 0.0 ? sum_e : 1.0));
-                drawn[p] = best;
-                scores[p] = prob;
-                conf[p] = prob;
+#if defined(_OPENMP)
+                #pragma omp barrier
+#endif
+
+                auto& cands = ws_sample_cands[static_cast<size_t>(tid)];
+                for (int oi = o0; oi < o1; ++oi) {
+                    const int p = ws_open_pos[oi];
+                    float* lv = ws_open_logits.data() + static_cast<size_t>(oi) * static_cast<size_t>(vocab_size);
+
+                    // Apply repeat_penalty to previously committed + currently frozen tokens
+                    if (use_rep_pen) {
+                        const float rp = params.repeat_penalty;
+                        for (int32_t pid : ws_penalty_ids) {
+                            if (lv[pid] > 0.0f) lv[pid] /= rp;
+                            else lv[pid] *= rp;
+                        }
+                    }
+
+                    // Fast AVX2 argmax
+                    float mx = lv[0];
+                    int32_t best = 0;
+#if defined(__AVX2__)
+                    {
+                        __m256 vmx = _mm256_loadu_ps(lv);
+                        int32_t v = 8;
+                        for (; v + 8 <= vocab_size; v += 8) {
+                            vmx = _mm256_max_ps(vmx, _mm256_loadu_ps(lv + v));
+                        }
+                        mx = basil_hmax256_ps(vmx);
+                        for (; v < vocab_size; ++v) {
+                            if (lv[v] > mx) mx = lv[v];
+                        }
+                        const __m256 vtarget = _mm256_set1_ps(mx);
+                        int32_t vi = 0;
+                        bool found = false;
+                        for (; vi + 8 <= vocab_size; vi += 8) {
+                            int mask = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(lv + vi), vtarget, _CMP_EQ_OQ));
+                            if (mask != 0) {
+                                best = vi + __builtin_ctz(mask);
+                                found = true;
+                                break;
+                            }
+                        }
+                        if (!found) {
+                            for (; vi < vocab_size; ++vi) {
+                                if (lv[vi] == mx) { best = vi; break; }
+                            }
+                        }
+                    }
+#else
+                    for (int32_t v = 1; v < vocab_size; ++v) {
+                        if (lv[v] > mx) { mx = lv[v]; best = v; }
+                    }
+#endif
+
+                    // Fast thresholded softmax denominator: skips ~65,000 near-zero logits cleanly!
+                    const float cutoff = mx - 18.0f;
+                    float sum_e = 0.0f;
+                    int32_t v = 0;
+#if defined(__AVX2__)
+                    {
+                        const __m256 vcut = _mm256_set1_ps(cutoff);
+                        for (; v + 8 <= vocab_size; v += 8) {
+                            int mask = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(lv + v), vcut, _CMP_GT_OQ));
+                            while (mask) {
+                                int lane = __builtin_ctz(mask);
+                                sum_e += std::exp(lv[v + lane] - mx);
+                                mask &= mask - 1;
+                            }
+                        }
+                    }
+#endif
+                    for (; v < vocab_size; ++v) {
+                        if (lv[v] > cutoff) sum_e += std::exp(lv[v] - mx);
+                    }
+
+                    int32_t chosen = best;
+                    float prob = 1.0f / (sum_e > 0.0f ? sum_e : 1.0f);
+
+                    if (use_sampling) {
+                        cands.clear();
+                        const float sc_cut = mx - 18.0f * params.temperature;
+                        int32_t sv = 0;
+#if defined(__AVX2__)
+                        {
+                            const __m256 vscut = _mm256_set1_ps(sc_cut);
+                            for (; sv + 8 <= vocab_size; sv += 8) {
+                                int mask = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(lv + sv), vscut, _CMP_GE_OQ));
+                                while (mask) {
+                                    int lane = __builtin_ctz(mask);
+                                    cands.emplace_back(lv[sv + lane], sv + lane);
+                                    mask &= mask - 1;
+                                }
+                            }
+                        }
+#endif
+                        for (; sv < vocab_size; ++sv) {
+                            if (lv[sv] >= sc_cut) cands.emplace_back(lv[sv], sv);
+                        }
+                        if (cands.empty()) {
+                            cands.emplace_back(mx, best);
+                        }
+
+                        if (params.top_k > 0 && static_cast<int>(cands.size()) > params.top_k) {
+                            std::partial_sort(cands.begin(), cands.begin() + params.top_k, cands.end(),
+                                              [](const auto& a, const auto& c) { return a.first > c.first; });
+                            cands.resize(static_cast<size_t>(params.top_k));
+                        } else {
+                            std::sort(cands.begin(), cands.end(),
+                                      [](const auto& a, const auto& c) { return a.first > c.first; });
+                        }
+
+                        const float cmx = cands[0].first;
+                        float tsum = 0.0f;
+                        for (auto& c : cands) {
+                            c.first = std::exp((c.first - cmx) * inv_t);
+                            tsum += c.first;
+                        }
+                        const float inv_tsum = 1.0f / (tsum > 0.0f ? tsum : 1.0f);
+                        for (auto& c : cands) c.first *= inv_tsum;
+
+                        float cum = 0.0f;
+                        size_t cut = cands.size();
+                        for (size_t ci = 0; ci < cands.size(); ++ci) {
+                            cum += cands[ci].first;
+                            if (cum >= top_p) { cut = ci + 1; break; }
+                        }
+                        cands.resize(std::max<size_t>(1, cut));
+
+                        uint64_t pos_rng = step_seed ^ (static_cast<uint64_t>(p + 1) * 0x9E3779B97F4A7C15ULL);
+                        float u = rng_uniform(pos_rng) * cum;
+                        float acc = 0.0f;
+                        chosen = cands.back().second;
+                        for (const auto& c : cands) {
+                            acc += c.first;
+                            if (u <= acc) { chosen = c.second; break; }
+                        }
+                        const float diff = lv[chosen] - mx;
+                        prob = (diff > -18.0f && sum_e > 0.0f) ? (std::exp(diff) / sum_e) : 0.0f;
+                    }
+
+                    ws_drawn[p] = chosen;
+                    ws_scores[p] = prob;
+                    conf[p] = prob;
+                }
             }
 
-            // Rank open positions by confidence descending
-            std::sort(open_pos.begin(), open_pos.end(), [&](int a, int c) { return scores[a] > scores[c]; });
+            // Rank open positions by genuine confidence descending
+            std::sort(ws_open_pos.begin(), ws_open_pos.end(),
+                      [&](int a, int c) { return ws_scores[a] > ws_scores[c]; });
 
-            // Commit top-1 + high-confidence peers up to max_commit_per_step.
-            // CRITICAL: unfrozen positions KEEP their original noise in `xt` (exact DuoDiT training distribution!),
-            // while `preview_xt` carries live argmax drafts for TUI crystallization visualization!
+            // Pure confidence-gated multi-token parallel commit (always commit #1; never force low-confidence tokens)
             int committed_this_step = 0;
-            for (int p : open_pos) {
-                preview_xt[p] = drawn[p];
-                if (committed_this_step == 0 || (committed_this_step < max_commit_per_step && scores[p] >= conf_thresh)) {
-                    xt[p] = drawn[p];
+            for (int p : ws_open_pos) {
+                preview_xt[p] = ws_drawn[p];
+                const bool take =
+                    (committed_this_step == 0) ||
+                    (committed_this_step == 1 && committed_this_step < max_commit_per_step && ws_scores[p] >= second_thresh) ||
+                    (committed_this_step < max_commit_per_step && ws_scores[p] >= conf_thresh);
+                if (take) {
+                    xt[p] = ws_drawn[p];
                     frozen[p] = 1;
-                    conf[p] = std::max(conf[p], 0.99f);
+                    conf[p] = ws_scores[p];
                     committed_this_step++;
                     n_open--;
                 }
             }
-            step += committed_this_step;
+            committed_total += committed_this_step;
 
             // Fire live diffusion visualizer callback!
             if (diff_cb) {
-                int stop_req = diff_cb(preview_xt.data(), conf.data(), frozen.data(), block_size, b, step, st.generated_tokens, user_data);
+                int stop_req = diff_cb(preview_xt.data(), conf.data(), frozen.data(), block_size, b,
+                                       committed_total, st.generated_tokens, user_data);
                 if (stop_req != 0) {
                     aborted = true;
                     st.stopped_by_user = 1;
@@ -1176,15 +1731,12 @@ int32_t BasilEngine::generate(
         // Emit committed tokens in order, stopping on <|im_end|> or user stop tokens
         for (int p = 0; p < block_size; ++p) {
             int32_t tid = xt[p];
-            bool is_stop = (tid == stop_token_id || tid == info.eos_token_id);
-            for (int s = 0; s < params.n_stop_tokens && s < 8; ++s) {
-                if (tid == params.stop_tokens[s]) { is_stop = true; break; }
-            }
-            if (is_stop) {
+            if (is_stop_id(tid)) {
                 hit_stop = true;
                 break;
             }
             if (tid == pad_token_id) continue;
+            committed_tokens.push_back(tid);
             st.generated_tokens++;
             if (commit_cb) {
                 int stop_req = commit_cb(tid, 0, user_data);
@@ -1202,13 +1754,8 @@ int32_t BasilEngine::generate(
 
         // Extend clean X0KVCache with this finished block if more blocks remain
         if (!hit_stop && !aborted && (b + 1) < n_gen_blocks) {
-            std::vector<float> hidden(static_cast<size_t>(block_size) * dim);
-            for (int i = 0; i < block_size; ++i) {
-                int32_t tid = std::max(0, std::min(vocab_size - 1, xt[i]));
-                dequantize_row(static_cast<const uint8_t*>(tok_embeddings.data) + static_cast<size_t>(tid) * emb_stride,
-                               tok_embeddings.type, hidden.data() + static_cast<size_t>(i) * dim, dim);
-            }
-            run_backbone(hidden, block_size, lo, 0.0f, n_loops, true, nullptr, nullptr, rng);
+            embed_tokens(xt.data(), block_size, ws_hidden.data());
+            run_backbone(ws_hidden.data(), block_size, lo, 0.0f, n_loops, true, nullptr, nullptr, rng);
             st.forward_passes++;
         }
     }

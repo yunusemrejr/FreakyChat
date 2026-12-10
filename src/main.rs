@@ -11,7 +11,7 @@ use ffi::{CpuInfo, Engine, FreakyGenParams, benchmark_simd, run_cpp_self_tests};
 use hf::{ModelFormat, curated_catalog, download_hf_files, inspect_hf_repo, scan_local_models};
 use std::io::{self, Write};
 use std::path::PathBuf;
-use tokenizer::{ChatTurn, FreakyTokenizer};
+use tokenizer::{ChatTurn, FreakyTokenizer, StreamDecoder};
 
 #[derive(Parser)]
 #[command(
@@ -338,7 +338,11 @@ fn cmd_run(
         role: "user".into(),
         content: prompt.to_string(),
     }];
-    let (prompt_tokens, extra_stops) = tok.build_chat_prompt(&turns, info.is_diffusion, enable_thinking);
+    let built = tok.build_chat_prompt(&turns, info.is_diffusion, enable_thinking);
+    let prompt_tokens = built.tokens;
+    let extra_stops = built.stop_ids;
+    let mut decoder = StreamDecoder::default();
+    if built.prefilled_think { print!("<think>\n"); }
     let mut params = FreakyGenParams {
         max_new_tokens: max_tokens,
         temperature: temp,
@@ -357,7 +361,7 @@ fn cmd_run(
             &prompt_tokens,
             &params,
             |tid| {
-                print!("{}", tok.decode_token(tid));
+                print!("{}", decoder.push(&tok, tid));
                 let _ = io::stdout().flush();
                 true
             },
@@ -365,12 +369,13 @@ fn cmd_run(
         )?
     } else {
         eng.generate_ar(&prompt_tokens, 0, &params, |tid, _lp| {
-            print!("{}", tok.decode_token(tid));
+            print!("{}", decoder.push(&tok, tid));
             let _ = io::stdout().flush();
             true
         })?
     };
 
+    print!("{}", decoder.flush(&tok));
     println!();
     eprintln!(
         "\nStats: prompt={} tok · gen={} tok · prefill={:.0}ms · decode={:.0}ms · {:.2} tok/s · fwd_passes={} · kv={}/{}",

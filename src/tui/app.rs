@@ -4,12 +4,12 @@ use crate::hf::{
     CatalogEntry, DownloadProgress, HfInspectResult, LocalModel, ModelFormat, curated_catalog,
     download_hf_files, inspect_hf_repo, scan_local_models,
 };
-use crate::tokenizer::{ChatTurn, FreakyTokenizer};
+use crate::tokenizer::{ChatTurn, FreakyTokenizer, StreamDecoder};
 use crate::tui::anim::AnimClock;
 use crate::tui::theme::ThemeMode;
 use crate::tui::ui::render_app;
 use anyhow::Result;
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers, EnableMouseCapture, DisableMouseCapture};
 use crossterm::execute;
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
 use ratatui::Terminal;
@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MessageRole {
@@ -69,6 +69,7 @@ pub enum WorkerCmd {
         kv_quant: i32,
     },
     ClearKv,
+    RunBench { threads: i32 },
     PullCatalog {
         entry: CatalogEntry,
     },
@@ -88,6 +89,9 @@ pub enum WorkerCmd {
 
 pub enum WorkerEvent {
     Status(String),
+    Info(String),
+    BenchResult(String),
+    ModelUnloaded,
     ModelLoaded {
         info: ModelInfo,
         display_name: String,
@@ -130,9 +134,13 @@ pub struct AppState {
     pub catalog: Vec<CatalogEntry>,
     pub messages: Vec<ChatMessage>,
     pub input: String,
-    pub scroll_offset: u16,
+    pub scroll_offset: usize,
+    pub last_max_scroll: std::cell::Cell<usize>,
+    pub discard_generation: bool,
+    pub rendered_cache: std::cell::RefCell<std::collections::HashMap<usize, (u64, usize, bool, String, Vec<ratatui::text::Line<'static>>) >>,
     pub auto_scroll: bool,
     pub is_generating: bool,
+    pub is_loading: bool,
     pub streaming_text: String,
     pub live_diff_tokens: Vec<String>,
     pub live_diff_conf: Vec<f32>,
@@ -144,6 +152,7 @@ pub struct AppState {
     pub basil_mode: i32,
     pub basil_loops: i32,
     pub basil_quant: i32,
+    pub temperature: f32,
     pub modal: ModalMode,
     pub modal_selected: usize,
     pub status_toast: Option<String>,
@@ -167,8 +176,12 @@ impl AppState {
             messages: Vec::new(),
             input: String::new(),
             scroll_offset: 0,
+            last_max_scroll: std::cell::Cell::new(0),
+            discard_generation: false,
+            rendered_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
             auto_scroll: true,
             is_generating: false,
+            is_loading: false,
             streaming_text: String::new(),
             live_diff_tokens: Vec::new(),
             live_diff_conf: Vec::new(),
@@ -180,6 +193,7 @@ impl AppState {
             basil_mode: 0,  // FAST confidence-gated multi-token commit
             basil_loops: 0, // 0 = model default (4)
             basil_quant: 0, // 0 = FCQ-Q4_0
+            temperature: 0.6,
             modal: ModalMode::None,
             modal_selected: 0,
             status_toast: None,
@@ -224,14 +238,21 @@ fn spawn_worker(
         let mut loaded_info: Option<ModelInfo> = None;
         let mut loaded_name = String::new();
         let mut last_prompt_tokens: Vec<i32> = Vec::new();
+        let mut kv_tokens: Vec<i32> = Vec::new();
 
         while let Ok(cmd) = cmd_rx.recv() {
             match cmd {
                 WorkerCmd::Shutdown => break,
+                WorkerCmd::RunBench { threads } => {
+                    let (fails, report) = run_cpp_self_tests();
+                    let gflops = benchmark_simd(threads);
+                    let _ = ev_tx.send(WorkerEvent::BenchResult(format!("C++20 SIMD Kernel Self-Test (fails={fails}) · Zen3 Q4_0 matvec ({threads} threads): {gflops:.2} GFLOP/s\n{}", report.trim())));
+                }
                 WorkerCmd::ClearKv => {
                     if let Some(eng) = &mut engine {
                         eng.kv_clear();
                         last_prompt_tokens.clear();
+                        kv_tokens.clear();
                         let _ = ev_tx.send(WorkerEvent::KvUpdated {
                             used: eng.kv_used(),
                             capacity: eng.kv_capacity(),
@@ -240,18 +261,18 @@ fn spawn_worker(
                 }
                 WorkerCmd::CompactKv { sink, keep_recent } => {
                     if let Some(eng) = &mut engine {
-                        let before = eng.kv_used().max(0) as usize;
+                        let before_len = kv_tokens.len();
                         let new_len = eng.kv_compact(sink, keep_recent);
-                        let after = new_len.max(0) as usize;
-                        // Keep last_prompt_tokens aligned with the compacted [sink + recent] KV layout
-                        if after < before && last_prompt_tokens.len() >= before {
-                            let s = (sink.max(0) as usize).min(last_prompt_tokens.len());
-                            let r = after.saturating_sub(s).min(last_prompt_tokens.len().saturating_sub(s));
-                            let mut compacted = Vec::with_capacity(s + r);
-                            compacted.extend_from_slice(&last_prompt_tokens[..s]);
-                            let tail_start = last_prompt_tokens.len() - r;
-                            compacted.extend_from_slice(&last_prompt_tokens[tail_start..]);
-                            last_prompt_tokens = compacted;
+                        if new_len > 0 && (new_len as usize) < before_len {
+                            let s = (sink.max(0) as usize).min(new_len as usize).min(before_len);
+                            let r = (new_len as usize).saturating_sub(s);
+                            let mut compacted = kv_tokens[..s].to_vec();
+                            let tail_start = before_len.saturating_sub(r);
+                            compacted.extend_from_slice(&kv_tokens[tail_start..]);
+                            kv_tokens = compacted;
+                        } else if new_len <= 0 || (new_len as usize) != before_len {
+                            last_prompt_tokens.clear();
+                            kv_tokens.clear();
                         }
                         let _ = ev_tx.send(WorkerEvent::KvUpdated {
                             used: new_len.max(0),
@@ -262,11 +283,13 @@ fn spawn_worker(
                 WorkerCmd::ResizeKv { new_ctx, kv_quant } => {
                     if let Some(eng) = &mut engine {
                         let cap = eng.kv_resize(new_ctx, kv_quant);
-                        last_prompt_tokens.clear();
-                        let _ = ev_tx.send(WorkerEvent::KvUpdated {
-                            used: eng.kv_used(),
-                            capacity: cap.max(256),
-                        });
+                        if cap < 0 {
+                            let _ = ev_tx.send(WorkerEvent::Error("KV resize failed".into()));
+                        } else {
+                            last_prompt_tokens.clear();
+                            kv_tokens.clear();
+                            let _ = ev_tx.send(WorkerEvent::KvUpdated { used: eng.kv_used(), capacity: cap });
+                        }
                     }
                 }
                 WorkerCmd::LoadLocal {
@@ -282,6 +305,7 @@ fn spawn_worker(
                     tokenizer = None;
                     loaded_info = None;
                     last_prompt_tokens.clear();
+                    kv_tokens.clear();
 
                     let res: Result<(Engine, FreakyTokenizer)> = (|| match model.format {
                         ModelFormat::Gguf => {
@@ -320,6 +344,7 @@ fn spawn_worker(
                             });
                         }
                         Err(e) => {
+                            let _ = ev_tx.send(WorkerEvent::ModelUnloaded);
                             let _ = ev_tx.send(WorkerEvent::Error(format!("Load failed: {e}")));
                         }
                     }
@@ -334,9 +359,13 @@ fn spawn_worker(
                         let _ = ev_tx.send(WorkerEvent::Error("No model loaded. Run /models to load or pull one.".into()));
                         continue;
                     };
-                    cancel_flag.store(false, Ordering::SeqCst);
 
-                    let (prompt_tokens, extra_stops) = tok.build_chat_prompt(&turns, info.is_diffusion, enable_thinking);
+                    let built = tok.build_chat_prompt(&turns, info.is_diffusion, enable_thinking);
+                    let prompt_tokens = built.tokens;
+                    let extra_stops = built.stop_ids;
+                    let prefix = if built.prefilled_think { "<think>\n" } else { "" };
+                    if !prefix.is_empty() { let _ = ev_tx.send(WorkerEvent::Token(prefix.into())); }
+                    let mut decoder = StreamDecoder::default();
                     let n_stops = extra_stops.len().min(8);
                     for (i, &sid) in extra_stops.iter().take(n_stops).enumerate() {
                         params.stop_tokens[i] = sid;
@@ -344,6 +373,7 @@ fn spawn_worker(
                     params.n_stop_tokens = n_stops as i32;
 
                     let mut gen_ids: Vec<i32> = Vec::new();
+                    let mut ar_engine_prompt: Vec<i32> = Vec::new();
                     let result = if info.is_diffusion {
                         let tx_c = ev_tx.clone();
                         let tx_d = ev_tx.clone();
@@ -354,18 +384,19 @@ fn spawn_worker(
                             &params,
                             |tid| {
                                 gen_ids.push(tid);
-                                let piece = tok.decode_token(tid);
+                                let piece = decoder.push(tok, tid);
                                 if !piece.is_empty() {
                                     let _ = tx_c.send(WorkerEvent::Token(piece));
                                 }
                                 !cf_c.load(Ordering::Relaxed)
                             },
                             |frame| {
+                                let mut preview_decoder = StreamDecoder::default();
                                 let strs: Vec<String> = frame
                                     .tokens
                                     .iter()
                                     .map(|&tid| {
-                                        let s = tok.decode_token(tid);
+                                        let s = preview_decoder.push(tok, tid);
                                         if s.is_empty() { "·".into() } else { s }
                                     })
                                     .collect();
@@ -380,23 +411,37 @@ fn spawn_worker(
                             },
                         )
                     } else {
-                        // Compute reusable KV prefix length cleanly!
-                        let prefix_keep = if reset_kv {
-                            0
-                        } else {
+                        // Preserve compacted KV across turns: when the new turn purely appends onto
+                        // `last_prompt_tokens`, feed `[kv_tokens, new_tail]` with `prefix_keep = kv_tokens.len()`.
+                        let kv_used_now = eng.kv_used().max(0) as usize;
+                        let (eng_prompt, prefix_keep): (&[i32], i32) = if reset_kv {
+                            (&prompt_tokens, 0)
+                        } else if !last_prompt_tokens.is_empty()
+                            && !kv_tokens.is_empty()
+                            && kv_tokens.len() <= kv_used_now
+                            && prompt_tokens.len() > last_prompt_tokens.len()
+                            && prompt_tokens.starts_with(&last_prompt_tokens)
+                        {
+                            ar_engine_prompt.clear();
+                            ar_engine_prompt.extend_from_slice(&kv_tokens);
+                            ar_engine_prompt.extend_from_slice(&prompt_tokens[last_prompt_tokens.len()..]);
+                            (&ar_engine_prompt, kv_tokens.len() as i32)
+                        } else if kv_tokens == last_prompt_tokens {
                             let common = last_prompt_tokens
                                 .iter()
                                 .zip(prompt_tokens.iter())
                                 .take_while(|(a, b)| a == b)
                                 .count();
-                            common.min(eng.kv_used().max(0) as usize) as i32
+                            (&prompt_tokens, common.min(kv_used_now) as i32)
+                        } else {
+                            (&prompt_tokens, 0)
                         };
 
                         let tx_t = ev_tx.clone();
                         let cf_t = cancel_flag.clone();
-                        eng.generate_ar(&prompt_tokens, prefix_keep, &params, |tid, _lp| {
+                        eng.generate_ar(eng_prompt, prefix_keep, &params, |tid, _lp| {
                             gen_ids.push(tid);
-                            let piece = tok.decode_token(tid);
+                            let piece = decoder.push(tok, tid);
                             if !piece.is_empty() {
                                 let _ = tx_t.send(WorkerEvent::Token(piece));
                             }
@@ -406,10 +451,38 @@ fn spawn_worker(
 
                     match result {
                         Ok(stats) => {
-                            let full_text = tok.decode(&gen_ids);
-                            if !info.is_diffusion {
-                                last_prompt_tokens = prompt_tokens;
-                                last_prompt_tokens.extend(&gen_ids);
+                            let tail = decoder.flush(tok);
+                            if !tail.is_empty() { let _ = ev_tx.send(WorkerEvent::Token(tail)); }
+                            let full_text = format!("{}{}", prefix, tok.decode(&gen_ids));
+                            let kv_used_after = eng.kv_used().max(0) as usize;
+                            // Maintain exact invariant: kv_tokens.len() == eng.kv_used().
+                            // On max_new/abort, the final emitted token was not forwarded into KV,
+                            // so only the forwarded prefix `gen_ids[..fwd_gen]` enters kv_tokens & last_prompt_tokens.
+                            if !info.is_diffusion && stats.kv_compactions == 0 {
+                                let base_eng_len = if !ar_engine_prompt.is_empty() {
+                                    ar_engine_prompt.len()
+                                } else {
+                                    prompt_tokens.len()
+                                };
+                                if kv_used_after >= base_eng_len && kv_used_after <= base_eng_len + gen_ids.len() {
+                                    let fwd_gen = kv_used_after - base_eng_len;
+                                    if !ar_engine_prompt.is_empty() {
+                                        kv_tokens = ar_engine_prompt;
+                                        kv_tokens.extend_from_slice(&gen_ids[..fwd_gen]);
+                                        last_prompt_tokens = prompt_tokens;
+                                        last_prompt_tokens.extend_from_slice(&gen_ids[..fwd_gen]);
+                                    } else {
+                                        kv_tokens = prompt_tokens;
+                                        kv_tokens.extend_from_slice(&gen_ids[..fwd_gen]);
+                                        last_prompt_tokens = kv_tokens.clone();
+                                    }
+                                } else {
+                                    last_prompt_tokens.clear();
+                                    kv_tokens.clear();
+                                }
+                            } else {
+                                last_prompt_tokens.clear();
+                                kv_tokens.clear();
                             }
                             let _ = ev_tx.send(WorkerEvent::KvUpdated {
                                 used: eng.kv_used(),
@@ -456,7 +529,7 @@ fn spawn_worker(
                                 format!("HuggingFace results for '{query}' (use /inspect or /pull):\n{}", lines.join("\n"))
                             };
                             let _ = ev_tx.send(WorkerEvent::Status(format!("Found results for '{query}'")));
-                            let _ = ev_tx.send(WorkerEvent::Error(summary));
+                            let _ = ev_tx.send(WorkerEvent::Info(summary));
                         }
                         Err(e) => { let _ = ev_tx.send(WorkerEvent::Error(format!("HF search failed: {e}"))); }
                     }
@@ -547,34 +620,37 @@ pub fn run_tui(initial_model: Option<String>, demo_scene: Option<String>) -> Res
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
 
-    let frame_dur = Duration::from_millis(16); // smooth 60fps
-    let mut last_tick = Instant::now();
-
+    let mut dirty = true;
     let loop_res: Result<()> = (|| {
         while !app.should_quit {
-            // Drain worker events
             while let Ok(ev) = ev_rx.try_recv() {
                 handle_worker_event(&mut app, ev);
+                dirty = true;
             }
-
-            terminal.draw(|f| render_app(f, &app))?;
-
-            let timeout = frame_dur.saturating_sub(last_tick.elapsed());
-            if event::poll(timeout)?
-                && let Event::Key(key) = event::read()?
-                && key.kind == KeyEventKind::Press
-            {
-                handle_key(&mut app, key.code, key.modifiers, &cmd_tx, &cancel_flag);
+            let animated = app.is_generating || app.is_loading || app.active_download.is_some() || app.clock.banner_flash_ticks > 0;
+            if dirty || animated {
+                if animated { app.clock.advance(true); }
+                terminal.draw(|f| render_app(f, &app))?;
+                dirty = false;
             }
-
-            if last_tick.elapsed() >= frame_dur {
-                app.clock.advance(app.is_generating || app.active_download.is_some());
-                last_tick = Instant::now();
+            let timeout = Duration::from_millis(if animated { 33 } else { 150 });
+            if event::poll(timeout)? {
+                match event::read()? {
+                    Event::Key(key) if key.kind == KeyEventKind::Press || key.kind == KeyEventKind::Repeat =>
+                        handle_key(&mut app, key.code, key.modifiers, &cmd_tx, &cancel_flag),
+                    Event::Mouse(mouse) => match mouse.kind {
+                        event::MouseEventKind::ScrollUp => scroll_up(&mut app, 3),
+                        event::MouseEventKind::ScrollDown => scroll_down(&mut app, 3),
+                        _ => {}
+                    },
+                    _ => {}
+                }
+                dirty = true;
             }
         }
         Ok(())
@@ -582,7 +658,7 @@ pub fn run_tui(initial_model: Option<String>, demo_scene: Option<String>) -> Res
 
     let _ = cmd_tx.send(WorkerCmd::Shutdown);
     disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    execute!(terminal.backend_mut(), DisableMouseCapture, LeaveAlternateScreen)?;
     terminal.show_cursor()?;
     let _ = worker.join();
     loop_res
@@ -638,7 +714,15 @@ fn trigger_initial_model_load(app: &mut AppState, cmd_tx: &Sender<WorkerCmd>, sp
 
 fn handle_worker_event(app: &mut AppState, ev: WorkerEvent) {
     match ev {
+        WorkerEvent::BenchResult(s) => app.push_system(s),
+        WorkerEvent::Info(s) => app.push_system(s),
+        WorkerEvent::ModelUnloaded => {
+            app.loaded_model = None;
+            app.loaded_display.clear();
+            app.is_loading = false;
+        }
         WorkerEvent::Status(s) => {
+            if s.starts_with("Loading ") { app.is_loading = true; }
             app.status_toast = Some(s);
         }
         WorkerEvent::LoadProgress(p, stage) => {
@@ -652,6 +736,7 @@ fn handle_worker_event(app: &mut AppState, ev: WorkerEvent) {
             });
         }
         WorkerEvent::ModelLoaded { info, display_name } => {
+            app.is_loading = false;
             app.active_download = None;
             app.governor.bind_model(&info);
             app.clock.trigger_flash();
@@ -667,8 +752,7 @@ fn handle_worker_event(app: &mut AppState, ev: WorkerEvent) {
             app.modal = ModalMode::None;
         }
         WorkerEvent::Token(piece) => {
-            app.streaming_text.push_str(&piece);
-            app.auto_scroll = true;
+            if !app.discard_generation { app.streaming_text.push_str(&piece); }
         }
         WorkerEvent::DiffusionStep {
             tokens,
@@ -677,12 +761,12 @@ fn handle_worker_event(app: &mut AppState, ev: WorkerEvent) {
             block_index,
             step,
         } => {
+            if app.discard_generation { return; }
             app.live_diff_tokens = tokens;
             app.live_diff_conf = conf;
             app.live_diff_frozen = frozen;
             app.live_diffusion_block = block_index;
             app.live_diffusion_step = step;
-            app.auto_scroll = true;
         }
         WorkerEvent::GenerationDone {
             full_text,
@@ -690,13 +774,14 @@ fn handle_worker_event(app: &mut AppState, ev: WorkerEvent) {
             model_label,
         } => {
             app.is_generating = false;
+            if app.discard_generation { app.discard_generation = false; return; }
             app.streaming_text.clear();
             app.live_diff_tokens.clear();
             app.live_diff_conf.clear();
             app.live_diff_frozen.clear();
             app.last_tps = stats.tokens_per_sec;
             app.governor.kv_used = stats.kv_used_tokens;
-            app.governor.active_ctx = stats.kv_capacity_tokens;
+            app.governor.commit_resize(stats.kv_capacity_tokens);
 
             let accent = app.loaded_model.as_ref().map(|m| {
                 if m.is_diffusion {
@@ -726,11 +811,10 @@ fn handle_worker_event(app: &mut AppState, ev: WorkerEvent) {
                 meta_line: Some(meta),
                 accent_hint: accent,
             });
-            app.auto_scroll = true;
         }
         WorkerEvent::KvUpdated { used, capacity } => {
             app.governor.kv_used = used;
-            app.governor.active_ctx = capacity;
+            app.governor.commit_resize(capacity);
         }
         WorkerEvent::DownloadTick(prog) => {
             app.active_download = Some(prog);
@@ -749,7 +833,9 @@ fn handle_worker_event(app: &mut AppState, ev: WorkerEvent) {
             app.last_hf_inspect = Some(res);
         }
         WorkerEvent::Error(e) => {
+            app.is_loading = false;
             app.is_generating = false;
+            app.discard_generation = false;
             app.active_download = None;
             app.streaming_text.clear();
             app.live_diff_tokens.clear();
@@ -778,7 +864,7 @@ fn handle_key(
                 }
                 return;
             }
-            KeyCode::Char('m') => {
+            KeyCode::Char('o') => {
                 app.local_models = scan_local_models();
                 app.modal = if app.modal == ModalMode::Models { ModalMode::None } else { ModalMode::Models };
                 app.modal_selected = 0;
@@ -788,12 +874,13 @@ fn handle_key(
                 app.show_thinking = !app.show_thinking;
                 app.status_toast = Some(format!(
                     "Reasoning display: {}",
-                    if app.show_thinking { "expanded" } else { "collapsed" }
+                    if app.show_thinking { "EXPANDED" } else { "COLLAPSED" }
                 ));
                 return;
             }
             KeyCode::Char('l') => {
-                app.messages.clear();
+                if app.is_generating { cancel_flag.store(true, Ordering::SeqCst); app.discard_generation = true; }
+                reset_chat(app);
                 let _ = cmd_tx.send(WorkerCmd::ClearKv);
                 app.status_toast = Some("Cleared conversation & KV cache".into());
                 return;
@@ -802,6 +889,12 @@ fn handle_key(
         }
     }
 
+    if code == KeyCode::F(2) {
+        app.local_models = scan_local_models();
+        app.modal = if app.modal == ModalMode::Models { ModalMode::None } else { ModalMode::Models };
+        app.modal_selected = 0;
+        return;
+    }
     // Modal navigation
     if app.modal != ModalMode::None {
         match code {
@@ -822,6 +915,8 @@ fn handle_key(
             KeyCode::Enter if app.modal == ModalMode::Models => {
                 let n_local = app.local_models.len();
                 if app.modal_selected < n_local {
+                    if app.is_generating { cancel_flag.store(true, Ordering::SeqCst); app.discard_generation = true; }
+                    reset_chat(app);
                     let lm = app.local_models[app.modal_selected].clone();
                     let is_basil = lm.format == ModelFormat::BasilDiffusion;
                     let is_nb = lm.display_name.to_lowercase().contains("nanbeige");
@@ -856,34 +951,73 @@ fn handle_key(
             }
         }
         KeyCode::PageUp => {
-            app.auto_scroll = false;
-            app.scroll_offset = app.scroll_offset.saturating_sub(8);
+            scroll_up(app, 8);
         }
         KeyCode::PageDown => {
-            app.scroll_offset = app.scroll_offset.saturating_add(8);
+            scroll_down(app, 8);
         }
+        KeyCode::Up if mods.contains(KeyModifiers::CONTROL) => scroll_up(app, 1),
+        KeyCode::Down if mods.contains(KeyModifiers::CONTROL) => scroll_down(app, 1),
+        KeyCode::Home => { app.scroll_offset = 0; app.auto_scroll = false; }
+        KeyCode::End => { app.scroll_offset = app.last_max_scroll.get(); app.auto_scroll = true; }
         KeyCode::Backspace => {
             app.input.pop();
         }
         KeyCode::Enter => {
             let line = app.input.trim().to_string();
+            if app.is_generating && !line.starts_with('/') {
+                app.status_toast = Some("Generating… press Esc to stop first".into());
+                return;
+            }
             app.input.clear();
             if line.is_empty() {
                 return;
             }
             if line.starts_with('/') {
+                if app.is_generating && matches!(line.split_whitespace().next(), Some("/clear" | "/models" | "/m" | "/quit" | "/exit" | "/q")) {
+                    cancel_flag.store(true, Ordering::SeqCst);
+                    app.discard_generation = true;
+                }
                 handle_slash_command(app, &line, cmd_tx);
             } else {
+                cancel_flag.store(false, Ordering::SeqCst);
                 submit_user_message(app, line, cmd_tx);
             }
         }
-        KeyCode::Char(c) => {
-            if !app.is_generating {
-                app.input.push(c);
-            }
+        KeyCode::Char(c) if !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+            app.input.push(c);
         }
         _ => {}
     }
+}
+
+fn reset_chat(app: &mut AppState) {
+    app.messages.clear();
+    app.rendered_cache.borrow_mut().clear();
+    app.streaming_text.clear();
+    app.live_diff_tokens.clear();
+    app.live_diff_conf.clear();
+    app.live_diff_frozen.clear();
+    app.live_diffusion_block = 0;
+    app.live_diffusion_step = 0;
+    app.governor.pruned_think_tokens = 0;
+    app.governor.compactions = 0;
+    app.scroll_offset = 0;
+    app.last_max_scroll.set(0);
+    app.auto_scroll = true;
+}
+
+fn scroll_up(app: &mut AppState, amount: usize) {
+    let max = app.last_max_scroll.get();
+    let current = if app.auto_scroll { max } else { app.scroll_offset.min(max) };
+    app.scroll_offset = current.saturating_sub(amount);
+    app.auto_scroll = false;
+}
+fn scroll_down(app: &mut AppState, amount: usize) {
+    let max = app.last_max_scroll.get();
+    let current = if app.auto_scroll { max } else { app.scroll_offset.min(max) };
+    app.scroll_offset = current.saturating_add(amount).min(max);
+    app.auto_scroll = app.scroll_offset >= max;
 }
 
 fn handle_slash_command(app: &mut AppState, cmd_line: &str, cmd_tx: &Sender<WorkerCmd>) {
@@ -904,20 +1038,20 @@ fn handle_slash_command(app: &mut AppState, cmd_line: &str, cmd_tx: &Sender<Work
             app.status_toast = Some(format!("Theme switched to {}", app.theme_mode.name()));
         }
         "/clear" => {
-            app.messages.clear();
+            reset_chat(app);
             let _ = cmd_tx.send(WorkerCmd::ClearKv);
             app.status_toast = Some("Conversation & KV cache reset".into());
         }
         "/think" => {
             match arg {
-                "on" | "1" | "true" => app.governor.enable_thinking = true,
-                "off" | "0" | "false" => app.governor.enable_thinking = false,
-                _ => app.governor.enable_thinking = !app.governor.enable_thinking,
+                "on" => app.governor.enable_thinking = true,
+                "off" => app.governor.enable_thinking = false,
+                "show" => app.show_thinking = true,
+                "hide" => app.show_thinking = false,
+                "" | "toggle" => app.governor.enable_thinking = !app.governor.enable_thinking,
+                _ => { app.push_system("Usage: /think [on|off|show|hide|toggle]"); return; }
             }
-            app.status_toast = Some(format!(
-                "Thinking mode: {}",
-                if app.governor.enable_thinking { "ON" } else { "OFF (low latency)" }
-            ));
+            app.status_toast = Some(format!("Thinking generation: {} · Ctrl+T display: {}", if app.governor.enable_thinking { "ON" } else { "OFF" }, if app.show_thinking { "EXPANDED" } else { "COLLAPSED" }));
         }
         "/mode" => {
             match arg {
@@ -952,6 +1086,15 @@ fn handle_slash_command(app: &mut AppState, cmd_line: &str, cmd_tx: &Sender<Work
                 app.push_system(format!("Usage: /threads <1..{}>", app.cpu.logical_cores));
             }
         }
+        "/temp" => {
+            if let Ok(t) = arg.parse::<f32>() && t.is_finite() && (0.0..=2.0).contains(&t) {
+                app.temperature = t;
+                let mode = if t <= 1e-4 { "greedy" } else { "sampled" };
+                app.status_toast = Some(format!("Temperature set to {t:.2} ({mode})"));
+            } else {
+                app.push_system(format!("Current temperature: {:.2} · Usage: /temp <0.0..2.0> (0 = greedy)", app.temperature));
+            }
+        }
         "/ctx" => {
             if arg.is_empty() {
                 app.push_system(format!(
@@ -982,7 +1125,6 @@ fn handle_slash_command(app: &mut AppState, cmd_line: &str, cmd_tx: &Sender<Work
             } else if let Ok(n) = arg.parse::<i32>() && n >= 256 {
                 let kvq = if app.governor.kv_quant_q8 { 1 } else { 0 };
                 let _ = cmd_tx.send(WorkerCmd::ResizeKv { new_ctx: n, kv_quant: kvq });
-                app.governor.active_ctx = n;
                 app.governor.last_event = Some(GovernorEvent {
                     summary: format!("Context window resized to {n} tokens"),
                     saved_tokens: 0,
@@ -1026,14 +1168,8 @@ fn handle_slash_command(app: &mut AppState, cmd_line: &str, cmd_tx: &Sender<Work
             }
         }
         "/bench" => {
-            let (fails, report) = run_cpp_self_tests();
-            let gflops = benchmark_simd(app.governor.active_threads);
-            app.push_system(format!(
-                "C++20 SIMD Kernel Self-Test (fails={fails}) · Zen3 Q4_0 matvec ({} threads): {:.2} GFLOP/s\n{}",
-                app.governor.active_threads,
-                gflops,
-                report.trim()
-            ));
+            let _ = cmd_tx.send(WorkerCmd::RunBench { threads: app.governor.active_threads });
+            app.status_toast = Some("Benchmark queued".into());
         }
         _ => {
             app.push_system(format!("Unknown command '{cmd}'. Type /help for commands."));
@@ -1056,6 +1192,7 @@ fn submit_user_message(app: &mut AppState, text: String, cmd_tx: &Sender<WorkerC
 
     // Build turn list with harness-level historical `<think>` pruning!
     let mut turns: Vec<ChatTurn> = Vec::new();
+    app.governor.pruned_think_tokens = 0;
     let mut est_chars = 0usize;
     for m in &app.messages {
         match m.role {
@@ -1097,7 +1234,7 @@ fn submit_user_message(app: &mut AppState, text: String, cmd_tx: &Sender<WorkerC
 
     let params = FreakyGenParams {
         max_new_tokens: 512,
-        temperature: 0.6,
+        temperature: app.temperature,
         top_p: 0.95,
         top_k: 20,
         repeat_penalty: 1.05,
@@ -1110,6 +1247,7 @@ fn submit_user_message(app: &mut AppState, text: String, cmd_tx: &Sender<WorkerC
     };
 
     app.is_generating = true;
+    app.discard_generation = false;
     app.streaming_text.clear();
     app.live_diff_tokens.clear();
     app.auto_scroll = true;
@@ -1244,5 +1382,36 @@ fn apply_demo_scene(app: &mut AppState, scene: &str) {
             app.modal_selected = 0;
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scroll_and_generation_input_are_bounded() {
+        let mut app = AppState::new(CpuInfo::detect());
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        app.last_max_scroll.set(20);
+        scroll_up(&mut app, 8);
+        assert_eq!(app.scroll_offset, 12);
+        assert!(!app.auto_scroll);
+        handle_worker_event(&mut app, WorkerEvent::Token("a".into()));
+        assert!(!app.auto_scroll);
+        scroll_down(&mut app, 100);
+        assert_eq!(app.scroll_offset, 20);
+        assert!(app.auto_scroll);
+        app.is_generating = true;
+        app.input = "hello".into();
+        handle_key(&mut app, KeyCode::Enter, KeyModifiers::NONE, &tx, &cancel);
+        assert_eq!(app.input, "hello");
+        assert!(rx.try_recv().is_err());
+        app.input = "/clear".into();
+        handle_key(&mut app, KeyCode::Enter, KeyModifiers::NONE, &tx, &cancel);
+        assert!(cancel.load(Ordering::SeqCst));
+        assert!(app.discard_generation);
+        assert!(matches!(rx.try_recv(), Ok(WorkerCmd::ClearKv)));
     }
 }

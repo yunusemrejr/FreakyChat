@@ -6,6 +6,7 @@
 
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace freaky {
@@ -60,6 +61,8 @@ struct KvCache {
 
 class TransformerEngine {
 public:
+    static constexpr int PREFILL_CHUNK = 32;
+
     GgufFile gguf;
     FreakyModelInfo info{};
 
@@ -86,7 +89,12 @@ public:
     KvCache kv;
     int total_compactions = 0;
 
-    // Reusable scratch buffers
+    // Precomputed RoPE cos/sin tables [rope_table_ctx * (rope_dim / 2)]
+    int rope_table_ctx = 0;
+    std::vector<float> rope_cos_table;
+    std::vector<float> rope_sin_table;
+
+    // Reusable decode scratch buffers
     std::vector<float> x_buf;
     std::vector<float> xb_buf;
     std::vector<float> q_buf;
@@ -96,9 +104,34 @@ public:
     std::vector<float> gate_buf;
     std::vector<float> up_buf;
     std::vector<float> logits_buf;
+    std::vector<float> attn_scores_buf; // [n_heads * kv.max_ctx]
     std::vector<BlockQ8Act> act_q8_buf;
     std::vector<BlockQ8Act> attn_q8_buf;
     std::vector<BlockQ8Act> ffn_q8_buf;
+    std::vector<BlockQ8_K> act_q8k_buf;
+    std::vector<BlockQ8_K> attn_q8k_buf;
+    std::vector<BlockQ8_K> ffn_q8k_buf;
+
+    // Persistent prefill chunk buffers (ZERO per-call heap allocations!)
+    std::vector<float> pf_X;
+    std::vector<float> pf_XB;
+    std::vector<float> pf_Q;
+    std::vector<float> pf_K;
+    std::vector<float> pf_V;
+    std::vector<float> pf_AO;
+    std::vector<float> pf_G;
+    std::vector<float> pf_U;
+    std::vector<BlockQ8Act> pf_XB_q8;
+    std::vector<BlockQ8_K>  pf_XB_q8k;
+    std::vector<BlockQ8Act> pf_AO_q8;
+    std::vector<BlockQ8_K>  pf_AO_q8k;
+    std::vector<BlockQ8Act> pf_G_q8;
+    std::vector<BlockQ8_K>  pf_G_q8k;
+    std::vector<float> pf_attn_scores; // [n_threads * kv.max_ctx]
+
+    // Reusable sampling buffer & PLD verify logits scratch [<=5 * vocab_size]
+    std::vector<std::pair<float, int32_t>> sample_cand_buf;
+    std::vector<float> pld_logits_buf;
 
     bool load(const std::string& path, int n_ctx, FreakyKvQuant kv_quant, std::string& err);
 
@@ -107,6 +140,9 @@ public:
 
     // Batched prefill for prompt tokens [0..n_tokens) starting at `start_pos`
     void prefill_batch(const int32_t* tokens, int n_tokens, int start_pos, bool compute_last_logits);
+
+    // Batched forward writing [n_tokens, vocab_size] logits into `out_logits` (used by lossless PLD)
+    void prefill_batch_all_logits(const int32_t* tokens, int n_tokens, int start_pos, float* out_logits);
 
     int32_t generate(
         const int32_t* prompt_tokens,
@@ -123,7 +159,13 @@ public:
 
 private:
     void alloc_scratch();
-    int32_t sample_logits(const FreakyGenParams& params, const std::vector<int32_t>& recent_tokens, uint64_t& rng_state);
+    void build_rope_table(int ctx);
+    void apply_rope_at(float* vec, int heads, int pos) const;
+    void prefill_batch_impl(const int32_t* tokens, int n_tokens, int start_pos, bool compute_last_logits, float* out_all_logits);
+    void apply_repeat_penalty(float* logits, const FreakyGenParams& params, const std::vector<int32_t>& recent_tokens) const;
+    void build_sample_distribution(float* logits, const FreakyGenParams& params, const std::vector<int32_t>& recent_tokens);
+    int32_t sample_logits_from(float* logits, const FreakyGenParams& params, const std::vector<int32_t>& recent_tokens, uint64_t& rng_state);
+    int32_t verify_or_sample_draft(float* logits, int32_t draft_tok, const FreakyGenParams& params, const std::vector<int32_t>& recent_tokens, uint64_t& rng_state, bool& accepted);
 };
 
 } // namespace freaky

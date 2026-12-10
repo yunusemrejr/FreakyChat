@@ -16,7 +16,7 @@ FreakyChat focuses solely on fast, clutter-free local chatting. It downloads com
 
 ## Why FreakyChat?
 
-1. **Custom C++20 Zen 3 SIMD Engine (`engine/`)** — Zero external inference dependencies. Hand-tuned AVX2 + FMA + F16C integer dot-product kernels (`vpmaddubsw` + `vpmaddwd`) for `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `F16`, `BF16`, and `F32`, online `Q8` activation quantization, 4-token register-blocked batched GEMM, and automatic Linux physical-core topology detection (pins to physical Zen 3 cores to avoid SMT cache thrashing during memory-bandwidth-bound decode).
+1. **Custom C++20 Zen 3 SIMD Engine (`engine/`)** — Zero external inference dependencies. Hand-tuned AVX2 + FMA + F16C integer dot-product kernels (`vpmaddubsw` + `vpmaddwd`) for `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `F16`, `BF16`, and `F32`, pure-integer `BlockQ8_K` superblock quantization, load-time `8×4` interleaved repacked GEMM (`RepackedQ4_0x8` / `RepackedQ8_0x8`), 4-token batched `Q4_K`/`Q5_K`/`Q6_K` prefill, single persistent `#pragma omp parallel` fused pipelines, lossless N-gram prompt-lookup speculative decoding (PLD), precomputed RoPE tables, `MADV_HUGEPAGE`, and automatic Linux physical-core topology detection.
 2. **Native Basil-1B `.fcq` Auto-Quantizer** — Standard GGUF runtimes do not run non-autoregressive diffusion language models. FreakyChat reads `Rhine-AI/basil-1b/model.safetensors` via `mmap` and quantizes the backbone to a cached Zen 3 `FCQ-Q4_0` file (~760 MB, keeping embeddings/lm_head at `Q8_0` and norms/adaLN in `F32`) on first load.
 3. **Harness-Level Dynamic Context Adjustments (`src/context.rs`)** —
    - Live `/proc/meminfo` & `/proc/loadavg` monitoring with automatic RAM-guard thread/context scaling.
@@ -27,14 +27,16 @@ FreakyChat focuses solely on fast, clutter-free local chatting. It downloads com
 
 ## Measured Performance (AMD Ryzen 5 7530U · 6c/12t · Ubuntu · CPU-Only)
 
-Measured directly on an AMD Ryzen 5 7530U (15W laptop chip, AVX2+FMA+F16C, no dedicated GPU, 6 physical core threads):
+Measured directly on an AMD Ryzen 5 7530U (15W laptop chip, AVX2+FMA+F16C, no dedicated GPU, 6 physical core threads) on the same prompt (`"Explain what a hash table is in 2 sentences." --max-tokens 64 --temp 0`) before (`c8e3a87`) vs after:
 
-| Benchmark / Model | Configuration | Prefill | Decode Speed | Notes |
+| Benchmark / Model | Configuration | Baseline (`c8e3a87`) | Optimized | Gain (Equal Config) |
 | --- | --- | --- | --- | --- |
-| C++20 `Q4_0` AVX2 int8 matvec | 6 physical cores | — | **73–91 GFLOP/s** | `freakychat bench` |
-| **Basil-1B** (`Rhine-AI/basil-1b`) | `FCQ-Q4_0`, 4× core loops (29 logical), `fast` | 913 ms | **3.82 tok/s** | Full quality block diffusion |
-| **Basil-1B** (`Rhine-AI/basil-1b`) | `FCQ-Q4_0`, 2× core loops (`--loops 2`), `fast` | 467 ms | **6.35 tok/s** | Turbo loop depth |
-| **Nanbeige4.3-3B** (`Q4_K_M`) | 2×22 looped (44 logical layers), `Q8_0` KV | 4.30 s | **2.83 tok/s** | ~4.42 GB weight reads/tok |
+| C++20 `Q4_0` AVX2 int8 matvec | 6 physical cores (`freakychat bench`) | 66.7 GFLOP/s | **92–136 GFLOP/s** | **1.4–2.0×** |
+| C++20 `RepackedQ4_0x8` 32-tok GEMM | 6 physical cores (`freakychat bench`) | — (new kernel) | **440–784 GFLOP/s** | New `8×4` AVX2 microkernel |
+| C++20 `Q4_K` / `Q6_K` `Q8_K` matvec | 6 physical cores (`freakychat bench`) | — (new kernel) | **134–256 / 105–198 GFLOP/s** | Pure-integer `BlockQ8_K` superblocks |
+| **Basil-1B** (`Rhine-AI/basil-1b`) | `FCQ-Q4_0`, 4× core loops (29 logical), `fast` | 859 ms prefill · **1.31 tok/s** decode | **143–269 ms** prefill · **4.80–5.95 tok/s** decode | **3.2–6.0×** prefill · **3.7–4.5×** decode |
+| **Basil-1B** (`--loops 2`, optional turbo) | `FCQ-Q4_0`, 2× core loops (19 logical), `fast`, `temp 0.6` | — | **148–178 ms** prefill · **6.77–7.45 tok/s** decode | Optional lower-loop mode |
+| **Nanbeige4.3-3B** (`Q4_K_M`) | 2×22 looped (44 logical layers), `Q8_0` KV | 3,174 ms warm prefill · **3.52 tok/s** decode | **762–1,198 ms** warm prefill · **3.93–4.24 tok/s** decode | **2.6–4.2×** prefill · **1.12–1.20×** decode (+ lossless N-gram PLD; 4.32 GB/tok DRAM-bound) |
 
 ## Quick Start
 
@@ -77,25 +79,31 @@ cargo build --release
 ./target/release/freakychat run nanbeige-4.3-3b-q4 --prompt "Explain CPU cache locality." --no-think
 ```
 
+## Documentation
+
+[Connecting models](docs/CONNECTING_MODELS.md) covers local and Hugging Face models, the curated catalog, and adding GGUF or native architectures.
+
 ## TUI Commands & Shortcuts
 
 | Command / Key | Action |
 | --- | --- |
-| `/models` or `Ctrl+M` | Open local models & curated Ryzen 5 HuggingFace catalog |
+| `/models`, `/m`, `Ctrl+O`, or `F2` | Open local models & curated Ryzen 5 HuggingFace catalog |
 | `/pull <id \| owner/repo>` | Check compatibility & download a model from HuggingFace |
 | `/search <query>` | Search HuggingFace Hub for edge models |
 | `/inspect <owner/repo>` | Inspect repo architecture, RAM estimate & Ryzen compatibility |
 | `/ctx [<n> \| compact \| auto]` | Resize context window, trigger RoPE KV compaction, or toggle auto governor |
-| `/think [on \| off]` | Toggle `<think>` reasoning generation |
+| `/think [on \| off \| toggle \| show \| hide]` | Set or toggle reasoning generation; show or hide its display |
 | `Ctrl+T` | Collapse / expand `<think>` reasoning blocks |
 | `/mode <fast \| balanced \| stepwise>` | Set Basil-1B diffusion block-commit mode |
 | `/loops <1..4>` | Tune Basil-1B core loop depth (`4` = default quality, `2` = turbo) |
-| `/quant <q4 \| q8 \| bf16>` | Choose Basil-1B FCQ quantization tier |
+| `/quant <q4 \| q8 \| bf16>` | Choose Basil-1B weight mode (reload model to apply) |
 | `/threads <n>` | Override Zen 3 CPU worker threads |
+| `/temp <0.0..2.0>` | Set sampling temperature (`0` = greedy, default `0.6`) |
 | `/bench` | Run live C++20 SIMD kernel self-test & GFLOP/s benchmark |
 | `/theme` | Cycle themes (`prism-ink`, `native-term`, `daylight`) |
 | `/clear` or `Ctrl+L` | Reset conversation & KV cache |
-| `Esc` / `Ctrl+C` | Stop active generation or exit |
+| `Esc` | Stop active generation |
+| `Ctrl+C` | Stop active generation, or exit when idle |
 
 ## Architecture
 
@@ -112,7 +120,7 @@ FreakyChat/
 ├── src/
 │   ├── main.rs                        # CLI (TUI, pull, list, search, inspect, bench, run)
 │   ├── ffi.rs                         # Safe Rust bindings to libfreaky_engine.a
-│   ├── tokenizer.rs                   # Native SentencePiece (GGUF) & ByteLevel BPE (HF JSON)
+│   ├── tokenizer.rs                   # GGUF & HF tokenizers, streaming decode and chat prompts
 │   ├── hf.rs                          # HuggingFace Hub search, compatibility checker & resumable pull
 │   ├── context.rs                     # Harness-level Dynamic Context Governor (/proc telemetry)
 │   └── tui/
@@ -121,7 +129,7 @@ FreakyChat/
 │       ├── ui.rs                      # Minimalist 3-zone borderless layout & Hub modal
 │       └── app.rs                     # Async worker thread, slash commands & event loop
 ├── build.rs                           # Compiles C++20 engine with OpenMP & native Zen 3 flags
-└── docs/                              # Rendered TUI screenshots
+└── docs/                              # Model guide and TUI screenshots
 ```
 
 ## License
