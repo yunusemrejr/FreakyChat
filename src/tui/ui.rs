@@ -748,12 +748,15 @@ fn parse_thinking(text: &str, is_streaming: bool) -> Vec<ContentSegment> {
         if !thinking && line_start {
             let spaces = rest.bytes().take_while(|b| *b == b' ').count();
             if spaces <= 3 && rest[spaces..].starts_with("```") {
-                // Only treat as fenced code delimiter when not inline ```code``` on one line
                 let after = &rest[spaces + 3..];
                 let line_end = after.find('\n').unwrap_or(after.len());
-                if !after[..line_end].contains("```") {
-                    fence = !fence;
+                if let Some(close_rel) = after[..line_end].find("```") {
+                    // Inline triple-backtick code span on a single line: skip over it untouched
+                    pos += spaces + 3 + close_rel + 3;
+                    line_start = false;
+                    continue;
                 }
+                fence = !fence;
             }
         }
         if !fence && !thinking && rest.starts_with("<think>") {
@@ -890,6 +893,7 @@ mod tests {
         assert_eq!(parse_thinking("```html\n<thi", true), vec![a("```html\n<thi")]);
         assert_eq!(parse_thinking("<think>a</think>use </think> ok", false), vec![t("a", true), a("use </think> ok")]);
         assert_eq!(parse_thinking("<think>\n```x```\n</think>\n42", false), vec![t("\n```x```\n", true), a("\n42")]);
+        assert_eq!(parse_thinking("```<think>x</think>```", false), vec![a("```<think>x</think>```")]);
     }
 
     #[test]

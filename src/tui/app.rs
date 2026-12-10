@@ -92,6 +92,7 @@ pub enum WorkerEvent {
     Info(String),
     BenchResult(String),
     ModelUnloaded,
+    GenError(String),
     ModelLoaded {
         info: ModelInfo,
         display_name: String,
@@ -356,7 +357,7 @@ fn spawn_worker(
                     reset_kv,
                 } => {
                     let (Some(eng), Some(tok), Some(info)) = (&mut engine, &tokenizer, &loaded_info) else {
-                        let _ = ev_tx.send(WorkerEvent::Error("No model loaded. Run /models to load or pull one.".into()));
+                        let _ = ev_tx.send(WorkerEvent::GenError("No model loaded. Run /models to load or pull one.".into()));
                         continue;
                     };
 
@@ -495,7 +496,7 @@ fn spawn_worker(
                             });
                         }
                         Err(e) => {
-                            let _ = ev_tx.send(WorkerEvent::Error(format!("Generation error: {e}")));
+                            let _ = ev_tx.send(WorkerEvent::GenError(format!("Generation error: {e}")));
                         }
                     }
                 }
@@ -656,6 +657,7 @@ pub fn run_tui(initial_model: Option<String>, demo_scene: Option<String>) -> Res
         Ok(())
     })();
 
+    cancel_flag.store(true, Ordering::SeqCst);
     let _ = cmd_tx.send(WorkerCmd::Shutdown);
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), DisableMouseCapture, LeaveAlternateScreen)?;
@@ -832,13 +834,17 @@ fn handle_worker_event(app: &mut AppState, ev: WorkerEvent) {
             app.status_toast = Some(format!("{} -> {}", res.repo_id, res.compat.label()));
             app.last_hf_inspect = Some(res);
         }
-        WorkerEvent::Error(e) => {
-            app.is_loading = false;
+        WorkerEvent::GenError(e) => {
             app.is_generating = false;
             app.discard_generation = false;
-            app.active_download = None;
             app.streaming_text.clear();
             app.live_diff_tokens.clear();
+            app.status_toast = Some(e.clone());
+            app.push_system(e);
+        }
+        WorkerEvent::Error(e) => {
+            app.is_loading = false;
+            app.active_download = None;
             app.status_toast = Some(e.clone());
             app.push_system(e);
         }
