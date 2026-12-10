@@ -1,0 +1,23 @@
+# Build artifacts
+/target
+/build
+*.o
+*.a
+*.so
+
+# Local model cache & quantized weights (never commit multi-GB weights)
+/models
+*.gguf
+*.safetensors
+*.fcq
+*.bin
+
+# Editor / OS / temp
+.DS_Store
+*.swp
+*.swo
+*.log
+/work
+/tmp
+.vscode/
+.idea/

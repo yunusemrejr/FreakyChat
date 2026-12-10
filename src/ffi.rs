@@ -1,0 +1,555 @@
+#![allow(dead_code)]
+
+use anyhow::{Result, bail};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::path::Path;
+
+#[repr(C)]
+pub struct FreakyEngineOpaque {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone)]
+pub struct FreakyCpuInfo {
+    pub model_name: [c_char; 128],
+    pub physical_cores: i32,
+    pub logical_cores: i32,
+    pub has_avx2: i32,
+    pub has_fma: i32,
+    pub has_f16c: i32,
+    pub has_avx512: i32,
+    pub recommended_threads: i32,
+    pub total_ram_bytes: u64,
+    pub avail_ram_bytes: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone)]
+pub struct FreakyModelInfo {
+    pub arch: i32,
+    pub arch_name: [c_char; 64],
+    pub model_name: [c_char; 128],
+    pub quant_label: [c_char; 32],
+    pub vocab_size: i32,
+    pub hidden_size: i32,
+    pub n_layers: i32,
+    pub n_logical_layers: i32,
+    pub n_loops: i32,
+    pub n_heads: i32,
+    pub n_kv_heads: i32,
+    pub head_dim: i32,
+    pub max_context: i32,
+    pub active_context: i32,
+    pub block_size: i32,
+    pub bos_token_id: i32,
+    pub eos_token_id: i32,
+    pub pad_token_id: i32,
+    pub kv_quant: i32,
+    pub weights_bytes: u64,
+    pub kv_cache_bytes: u64,
+    pub is_diffusion: i32,
+    pub supports_thinking: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone)]
+pub struct FreakyGenParams {
+    pub max_new_tokens: i32,
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: i32,
+    pub repeat_penalty: f32,
+    pub seed: u64,
+    pub basil_mode: i32,
+    pub basil_loops: i32,
+    pub basil_conf_thresh: f32,
+    pub stop_tokens: [i32; 8],
+    pub n_stop_tokens: i32,
+}
+
+impl Default for FreakyGenParams {
+    fn default() -> Self {
+        Self {
+            max_new_tokens: 512,
+            temperature: 0.6,
+            top_p: 0.95,
+            top_k: 20,
+            repeat_penalty: 1.05,
+            seed: 0,
+            basil_mode: 0, // FAST confidence-gated multi-token commit
+            basil_loops: 0,
+            basil_conf_thresh: 0.0,
+            stop_tokens: [0; 8],
+            n_stop_tokens: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Default)]
+pub struct FreakyGenStats {
+    pub prompt_tokens: i32,
+    pub generated_tokens: i32,
+    pub prefill_ms: f64,
+    pub decode_ms: f64,
+    pub tokens_per_sec: f64,
+    pub kv_used_tokens: i32,
+    pub kv_capacity_tokens: i32,
+    pub kv_compactions: i32,
+    pub forward_passes: i32,
+    pub stopped_by_user: i32,
+}
+
+type TokenCb = extern "C" fn(token_id: i32, loop_phase: i32, user_data: *mut c_void) -> c_int;
+type DiffusionCb = extern "C" fn(
+    block_tokens: *const i32,
+    block_conf: *const f32,
+    block_frozen: *const u8,
+    block_len: i32,
+    block_index: i32,
+    step: i32,
+    committed_so_far: i32,
+    user_data: *mut c_void,
+) -> c_int;
+type ProgressCb = extern "C" fn(progress: f32, stage: *const c_char, user_data: *mut c_void);
+
+unsafe extern "C" {
+    fn freaky_detect_cpu(out: *mut FreakyCpuInfo);
+    fn freaky_set_num_threads(n_threads: i32);
+    fn freaky_get_num_threads() -> i32;
+
+    fn freaky_load_gguf(
+        gguf_path: *const c_char,
+        n_ctx: i32,
+        kv_quant: i32,
+        n_threads: i32,
+        err_buf: *mut c_char,
+        err_buf_len: usize,
+    ) -> *mut FreakyEngineOpaque;
+
+    fn freaky_load_basil(
+        model_dir: *const c_char,
+        n_ctx: i32,
+        basil_quant: i32,
+        n_threads: i32,
+        progress_cb: Option<ProgressCb>,
+        progress_user_data: *mut c_void,
+        err_buf: *mut c_char,
+        err_buf_len: usize,
+    ) -> *mut FreakyEngineOpaque;
+
+    fn freaky_free(engine: *mut FreakyEngineOpaque);
+    fn freaky_get_model_info(engine: *const FreakyEngineOpaque, out: *mut FreakyModelInfo);
+    fn freaky_gguf_export_tokenizer_json(engine: *const FreakyEngineOpaque) -> *mut c_char;
+    fn freaky_free_string(s: *mut c_char);
+
+    fn freaky_kv_clear(engine: *mut FreakyEngineOpaque);
+    fn freaky_kv_used(engine: *const FreakyEngineOpaque) -> i32;
+    fn freaky_kv_capacity(engine: *const FreakyEngineOpaque) -> i32;
+    fn freaky_kv_bytes(engine: *const FreakyEngineOpaque) -> u64;
+    fn freaky_kv_compact(engine: *mut FreakyEngineOpaque, sink_tokens: i32, keep_recent: i32) -> i32;
+    fn freaky_kv_resize(engine: *mut FreakyEngineOpaque, new_ctx: i32, kv_quant: i32) -> i32;
+
+    fn freaky_generate_ar(
+        engine: *mut FreakyEngineOpaque,
+        prompt_tokens: *const i32,
+        n_prompt: i32,
+        kv_prefix_keep: i32,
+        params: *const FreakyGenParams,
+        cb: Option<TokenCb>,
+        user_data: *mut c_void,
+        out_stats: *mut FreakyGenStats,
+    ) -> i32;
+
+    fn freaky_generate_basil(
+        engine: *mut FreakyEngineOpaque,
+        prompt_tokens: *const i32,
+        n_prompt: i32,
+        params: *const FreakyGenParams,
+        commit_cb: Option<TokenCb>,
+        diff_cb: Option<DiffusionCb>,
+        user_data: *mut c_void,
+        out_stats: *mut FreakyGenStats,
+    ) -> i32;
+
+    fn freaky_benchmark_simd(n_threads: i32) -> f64;
+    fn freaky_run_self_tests(report_buf: *mut c_char, report_buf_len: usize) -> i32;
+}
+
+pub fn cstr_buf_to_string(buf: &[c_char]) -> String {
+    let ptr = buf.as_ptr();
+    unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
+}
+
+#[derive(Debug, Clone)]
+pub struct CpuInfo {
+    pub model_name: String,
+    pub physical_cores: i32,
+    pub logical_cores: i32,
+    pub has_avx2: bool,
+    pub has_fma: bool,
+    pub has_f16c: bool,
+    pub has_avx512: bool,
+    pub recommended_threads: i32,
+    pub total_ram_bytes: u64,
+    pub avail_ram_bytes: u64,
+}
+
+impl CpuInfo {
+    pub fn detect() -> Self {
+        let mut raw = FreakyCpuInfo {
+            model_name: [0; 128],
+            physical_cores: 0,
+            logical_cores: 0,
+            has_avx2: 0,
+            has_fma: 0,
+            has_f16c: 0,
+            has_avx512: 0,
+            recommended_threads: 0,
+            total_ram_bytes: 0,
+            avail_ram_bytes: 0,
+        };
+        unsafe { freaky_detect_cpu(&mut raw) };
+        Self {
+            model_name: cstr_buf_to_string(&raw.model_name),
+            physical_cores: raw.physical_cores,
+            logical_cores: raw.logical_cores,
+            has_avx2: raw.has_avx2 != 0,
+            has_fma: raw.has_fma != 0,
+            has_f16c: raw.has_f16c != 0,
+            has_avx512: raw.has_avx512 != 0,
+            recommended_threads: raw.recommended_threads.max(1),
+            total_ram_bytes: raw.total_ram_bytes,
+            avail_ram_bytes: raw.avail_ram_bytes,
+        }
+    }
+
+    pub fn simd_badge(&self) -> String {
+        let mut parts = Vec::new();
+        if self.has_avx2 { parts.push("AVX2"); }
+        if self.has_fma { parts.push("FMA"); }
+        if self.has_f16c { parts.push("F16C"); }
+        if self.has_avx512 { parts.push("AVX512"); }
+        if parts.is_empty() { "Scalar".into() } else { parts.join("+") }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelInfo {
+    pub arch: i32,
+    pub arch_name: String,
+    pub model_name: String,
+    pub quant_label: String,
+    pub vocab_size: i32,
+    pub hidden_size: i32,
+    pub n_layers: i32,
+    pub n_logical_layers: i32,
+    pub n_loops: i32,
+    pub n_heads: i32,
+    pub n_kv_heads: i32,
+    pub head_dim: i32,
+    pub max_context: i32,
+    pub active_context: i32,
+    pub block_size: i32,
+    pub bos_token_id: i32,
+    pub eos_token_id: i32,
+    pub pad_token_id: i32,
+    pub kv_quant: i32,
+    pub weights_bytes: u64,
+    pub kv_cache_bytes: u64,
+    pub is_diffusion: bool,
+    pub supports_thinking: bool,
+}
+
+impl From<FreakyModelInfo> for ModelInfo {
+    fn from(r: FreakyModelInfo) -> Self {
+        Self {
+            arch: r.arch,
+            arch_name: cstr_buf_to_string(&r.arch_name),
+            model_name: cstr_buf_to_string(&r.model_name),
+            quant_label: cstr_buf_to_string(&r.quant_label),
+            vocab_size: r.vocab_size,
+            hidden_size: r.hidden_size,
+            n_layers: r.n_layers,
+            n_logical_layers: r.n_logical_layers,
+            n_loops: r.n_loops,
+            n_heads: r.n_heads,
+            n_kv_heads: r.n_kv_heads,
+            head_dim: r.head_dim,
+            max_context: r.max_context,
+            active_context: r.active_context,
+            block_size: r.block_size,
+            bos_token_id: r.bos_token_id,
+            eos_token_id: r.eos_token_id,
+            pad_token_id: r.pad_token_id,
+            kv_quant: r.kv_quant,
+            weights_bytes: r.weights_bytes,
+            kv_cache_bytes: r.kv_cache_bytes,
+            is_diffusion: r.is_diffusion != 0,
+            supports_thinking: r.supports_thinking != 0,
+        }
+    }
+}
+
+pub struct DiffusionFrame {
+    pub tokens: Vec<i32>,
+    pub conf: Vec<f32>,
+    pub frozen: Vec<u8>,
+    pub block_index: i32,
+    pub step: i32,
+    pub committed_so_far: i32,
+}
+
+pub struct Engine {
+    ptr: *mut FreakyEngineOpaque,
+}
+
+unsafe impl Send for Engine {}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { freaky_free(self.ptr) };
+            self.ptr = std::ptr::null_mut();
+        }
+    }
+}
+
+impl Engine {
+    pub fn load_gguf(path: &Path, n_ctx: i32, kv_quant: i32, n_threads: i32) -> Result<Self> {
+        let cpath = CString::new(path.to_string_lossy().as_bytes())?;
+        let mut err_buf = vec![0 as c_char; 512];
+        let ptr = unsafe {
+            freaky_load_gguf(
+                cpath.as_ptr(),
+                n_ctx,
+                kv_quant,
+                n_threads,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if ptr.is_null() {
+            bail!("{}", cstr_buf_to_string(&err_buf));
+        }
+        Ok(Self { ptr })
+    }
+
+    pub fn load_basil<F>(
+        dir: &Path,
+        n_ctx: i32,
+        basil_quant: i32,
+        n_threads: i32,
+        mut on_progress: F,
+    ) -> Result<Self>
+    where
+        F: FnMut(f32, &str),
+    {
+        extern "C" fn tramp<F: FnMut(f32, &str)>(p: f32, stage: *const c_char, ud: *mut c_void) {
+            let f = unsafe { &mut *(ud as *mut F) };
+            let s = if stage.is_null() { "" } else { unsafe { CStr::from_ptr(stage) }.to_str().unwrap_or("") };
+            f(p, s);
+        }
+
+        let cdir = CString::new(dir.to_string_lossy().as_bytes())?;
+        let mut err_buf = vec![0 as c_char; 512];
+        let ptr = unsafe {
+            freaky_load_basil(
+                cdir.as_ptr(),
+                n_ctx,
+                basil_quant,
+                n_threads,
+                Some(tramp::<F>),
+                (&mut on_progress as *mut F).cast(),
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if ptr.is_null() {
+            bail!("{}", cstr_buf_to_string(&err_buf));
+        }
+        Ok(Self { ptr })
+    }
+
+    pub fn info(&self) -> ModelInfo {
+        let mut raw = FreakyModelInfo {
+            arch: 0,
+            arch_name: [0; 64],
+            model_name: [0; 128],
+            quant_label: [0; 32],
+            vocab_size: 0,
+            hidden_size: 0,
+            n_layers: 0,
+            n_logical_layers: 0,
+            n_loops: 1,
+            n_heads: 0,
+            n_kv_heads: 0,
+            head_dim: 0,
+            max_context: 0,
+            active_context: 0,
+            block_size: 1,
+            bos_token_id: 1,
+            eos_token_id: 2,
+            pad_token_id: 0,
+            kv_quant: 1,
+            weights_bytes: 0,
+            kv_cache_bytes: 0,
+            is_diffusion: 0,
+            supports_thinking: 0,
+        };
+        unsafe { freaky_get_model_info(self.ptr, &mut raw) };
+        raw.into()
+    }
+
+    pub fn export_gguf_tokenizer_json(&self) -> Option<String> {
+        let ptr = unsafe { freaky_gguf_export_tokenizer_json(self.ptr) };
+        if ptr.is_null() {
+            return None;
+        }
+        let s = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+        unsafe { freaky_free_string(ptr) };
+        Some(s)
+    }
+
+    pub fn kv_clear(&mut self) {
+        unsafe { freaky_kv_clear(self.ptr) };
+    }
+
+    pub fn kv_used(&self) -> i32 {
+        unsafe { freaky_kv_used(self.ptr) }
+    }
+
+    pub fn kv_capacity(&self) -> i32 {
+        unsafe { freaky_kv_capacity(self.ptr) }
+    }
+
+    pub fn kv_bytes(&self) -> u64 {
+        unsafe { freaky_kv_bytes(self.ptr) }
+    }
+
+    pub fn kv_compact(&mut self, sink_tokens: i32, keep_recent: i32) -> i32 {
+        unsafe { freaky_kv_compact(self.ptr, sink_tokens, keep_recent) }
+    }
+
+    pub fn kv_resize(&mut self, new_ctx: i32, kv_quant: i32) -> i32 {
+        unsafe { freaky_kv_resize(self.ptr, new_ctx, kv_quant) }
+    }
+
+    pub fn generate_ar<F>(
+        &mut self,
+        prompt: &[i32],
+        kv_prefix_keep: i32,
+        params: &FreakyGenParams,
+        mut on_token: F,
+    ) -> Result<FreakyGenStats>
+    where
+        F: FnMut(i32, i32) -> bool, // return true to continue, false to stop
+    {
+        extern "C" fn tramp<F: FnMut(i32, i32) -> bool>(tid: i32, lp: i32, ud: *mut c_void) -> c_int {
+            let f = unsafe { &mut *(ud as *mut F) };
+            if f(tid, lp) { 0 } else { 1 }
+        }
+        let mut stats = FreakyGenStats::default();
+        let rc = unsafe {
+            freaky_generate_ar(
+                self.ptr,
+                prompt.as_ptr(),
+                prompt.len() as i32,
+                kv_prefix_keep,
+                params,
+                Some(tramp::<F>),
+                (&mut on_token as *mut F).cast(),
+                &mut stats,
+            )
+        };
+        if rc < 0 {
+            bail!("Autoregressive generation failed (code {rc})");
+        }
+        Ok(stats)
+    }
+
+    pub fn generate_basil<FT, FD>(
+        &mut self,
+        prompt: &[i32],
+        params: &FreakyGenParams,
+        on_commit: FT,
+        on_diffusion: FD,
+    ) -> Result<FreakyGenStats>
+    where
+        FT: FnMut(i32) -> bool,
+        FD: FnMut(DiffusionFrame) -> bool,
+    {
+        struct State<FT, FD> {
+            on_commit: FT,
+            on_diffusion: FD,
+        }
+        extern "C" fn commit_tramp<FT: FnMut(i32) -> bool, FD: FnMut(DiffusionFrame) -> bool>(
+            tid: i32,
+            _lp: i32,
+            ud: *mut c_void,
+        ) -> c_int {
+            let st = unsafe { &mut *(ud as *mut State<FT, FD>) };
+            if (st.on_commit)(tid) { 0 } else { 1 }
+        }
+        extern "C" fn diff_tramp<FT: FnMut(i32) -> bool, FD: FnMut(DiffusionFrame) -> bool>(
+            toks: *const i32,
+            conf: *const f32,
+            frozen: *const u8,
+            len: i32,
+            block_idx: i32,
+            step: i32,
+            committed: i32,
+            ud: *mut c_void,
+        ) -> c_int {
+            let st = unsafe { &mut *(ud as *mut State<FT, FD>) };
+            let n = len.max(0) as usize;
+            let frame = DiffusionFrame {
+                tokens: unsafe { std::slice::from_raw_parts(toks, n) }.to_vec(),
+                conf: unsafe { std::slice::from_raw_parts(conf, n) }.to_vec(),
+                frozen: unsafe { std::slice::from_raw_parts(frozen, n) }.to_vec(),
+                block_index: block_idx,
+                step,
+                committed_so_far: committed,
+            };
+            if (st.on_diffusion)(frame) { 0 } else { 1 }
+        }
+
+        let mut st = State { on_commit, on_diffusion };
+        let mut stats = FreakyGenStats::default();
+        let rc = unsafe {
+            freaky_generate_basil(
+                self.ptr,
+                prompt.as_ptr(),
+                prompt.len() as i32,
+                params,
+                Some(commit_tramp::<FT, FD>),
+                Some(diff_tramp::<FT, FD>),
+                (&mut st as *mut State<FT, FD>).cast(),
+                &mut stats,
+            )
+        };
+        if rc < 0 {
+            bail!("Basil-1B diffusion generation failed (code {rc})");
+        }
+        Ok(stats)
+    }
+}
+
+pub fn set_num_threads(n: i32) {
+    unsafe { freaky_set_num_threads(n) };
+}
+
+pub fn get_num_threads() -> i32 {
+    unsafe { freaky_get_num_threads() }
+}
+
+pub fn benchmark_simd(n_threads: i32) -> f64 {
+    unsafe { freaky_benchmark_simd(n_threads) }
+}
+
+pub fn run_cpp_self_tests() -> (i32, String) {
+    let mut buf = vec![0 as c_char; 4096];
+    let fails = unsafe { freaky_run_self_tests(buf.as_mut_ptr(), buf.len()) };
+    (fails, cstr_buf_to_string(&buf))
+}

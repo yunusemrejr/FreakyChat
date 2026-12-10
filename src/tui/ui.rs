@@ -1,0 +1,836 @@
+use crate::context::PressureState;
+use crate::hf::{Compatibility, HfInspectResult};
+use crate::tui::anim::{
+    basil_crystallization_spans, braille_spinner, brand_wordmark_spans, composer_rule_spans,
+    context_meter_spans, kinetic_ribbon_spans, nanbeige_loop_pulse,
+};
+use crate::tui::app::{AppState, MessageRole, ModalMode};
+use crate::tui::theme::{Palette, ThemeMode};
+use ratatui::Frame;
+use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, Padding, Paragraph};
+use unicode_width::UnicodeWidthStr;
+
+pub fn render_app(f: &mut Frame, app: &AppState) {
+    let pal = Palette::for_mode(app.theme_mode);
+    let light_mode = app.theme_mode == ThemeMode::Daylight;
+    let area = f.area();
+
+    // Base background fill
+    if pal.bg != Color::Reset {
+        f.render_widget(Block::default().style(Style::default().bg(pal.bg)), area);
+    }
+
+    // Minimalist 3-zone vertical stack (zero sidebars!)
+    let composer_height = if app.active_download.is_some() { 5 } else { 4 };
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),              // Slim animated 1-line header
+            Constraint::Length(1),              // Subtle 1-line hairline / governor banner
+            Constraint::Min(8),                 // Open borderless conversation canvas
+            Constraint::Length(composer_height),// Floating bottom composer
+        ])
+        .split(area);
+
+    render_header(f, chunks[0], app, &pal, light_mode);
+    render_subbar(f, chunks[1], app, &pal);
+    render_canvas(f, chunks[2], app, &pal, light_mode);
+    render_composer(f, chunks[3], app, &pal, light_mode);
+
+    // Sleek modal overlay ONLY when user opens /models, /pull, or /help
+    if app.modal != ModalMode::None {
+        render_modal(f, area, app, &pal, light_mode);
+    }
+}
+
+fn active_accent(app: &AppState, pal: &Palette) -> Color {
+    match &app.loaded_model {
+        Some(m) if m.is_diffusion => pal.basil_lime,
+        Some(m) if m.arch_name == "nanbeige" => pal.nanbeige_gold,
+        Some(_) => pal.user_cyan,
+        None => pal.basil_lime,
+    }
+}
+
+fn render_header(f: &mut Frame, area: Rect, app: &AppState, pal: &Palette, light_mode: bool) {
+    let compact = area.width < 96;
+    let mut left: Vec<Span> = Vec::new();
+    left.push(Span::raw(" "));
+    left.extend(brand_wordmark_spans(&app.clock, light_mode));
+
+    let accent = active_accent(app, pal);
+    if let Some(m) = &app.loaded_model {
+        left.push(Span::styled(" · ", Style::default().fg(pal.fg_dim)));
+        left.push(Span::styled(
+            m.model_name.clone(),
+            Style::default().fg(accent).add_modifier(Modifier::BOLD),
+        ));
+        if !compact {
+            left.push(Span::styled(
+                format!(" {}", m.quant_label),
+                Style::default().fg(pal.fg_muted),
+            ));
+        }
+        if app.last_tps > 0.1 {
+            left.push(Span::styled(
+                format!(" {:.1}{}", app.last_tps, if compact { "t/s" } else { " tok/s" }),
+                Style::default().fg(pal.mint),
+            ));
+        }
+    } else {
+        left.push(Span::styled(" · ", Style::default().fg(pal.fg_dim)));
+        left.push(Span::styled("no model loaded", Style::default().fg(pal.fg_muted)));
+    }
+
+    // Right side: Dynamic Context meter + KV quant + Zen3 core count (width-aware, zero collision!)
+    let mut right: Vec<Span> = Vec::new();
+    let gov = &app.governor;
+    if app.loaded_model.is_some() {
+        right.push(Span::styled("ctx ", Style::default().fg(pal.fg_dim)));
+        right.extend(context_meter_spans(gov.fill_ratio(), pal));
+        right.push(Span::styled(
+            format!(
+                " {}/{} {} ",
+                fmt_k(gov.kv_used),
+                fmt_k(gov.active_ctx),
+                if gov.kv_quant_q8 { "Q8" } else { "F16" }
+            ),
+            Style::default().fg(pal.fg_muted),
+        ));
+    }
+    if !compact || app.loaded_model.is_none() {
+        right.push(Span::styled(
+            format!("{}c Zen3 ", gov.active_threads),
+            Style::default().fg(pal.fg_dim),
+        ));
+    }
+
+    let left_w: usize = left.iter().map(|s| s.content.width()).sum();
+    let right_w: usize = right.iter().map(|s| s.content.width()).sum();
+    let pad = (area.width as usize).saturating_sub(left_w + right_w);
+
+    let mut line_spans = left;
+    if pad >= 2 {
+        line_spans.push(Span::raw(" ".repeat(pad)));
+        line_spans.extend(right);
+    } else if pad == 1 {
+        line_spans.push(Span::raw(" "));
+        line_spans.extend(right);
+    } else {
+        line_spans.push(Span::raw("  "));
+        line_spans.extend(right);
+    }
+
+    f.render_widget(
+        Paragraph::new(Line::from(line_spans)).style(Style::default().bg(pal.bg)),
+        area,
+    );
+}
+
+fn render_subbar(f: &mut Frame, area: Rect, app: &AppState, pal: &Palette) {
+    // Show dynamic context governor banner when active/flashing, else clean hairline rule
+    if let Some(ev) = &app.governor.last_event
+        && (app.clock.banner_flash_ticks > 0 || ev.pressure != PressureState::Nominal)
+    {
+        let col = match ev.pressure {
+            PressureState::Nominal => pal.mint,
+            PressureState::Tight => pal.nanbeige_gold,
+            PressureState::Compacting | PressureState::Guarded => pal.governor_coral,
+        };
+        let line = Line::from(vec![
+            Span::styled(" ▸ ", Style::default().fg(col).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                format!("[{}] ", ev.pressure.label()),
+                Style::default().fg(col).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(ev.summary.clone(), Style::default().fg(pal.fg_muted)),
+        ]);
+        f.render_widget(Paragraph::new(line), area);
+        return;
+    }
+
+    if let Some(status) = &app.status_toast {
+        let line = Line::from(vec![
+            Span::styled(" ▸ ", Style::default().fg(pal.user_cyan)),
+            Span::styled(status.clone(), Style::default().fg(pal.fg_muted)),
+        ]);
+        f.render_widget(Paragraph::new(line), area);
+        return;
+    }
+
+    f.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            "─".repeat(area.width as usize),
+            Style::default().fg(pal.rule),
+        ))),
+        area,
+    );
+}
+
+fn render_canvas(f: &mut Frame, area: Rect, app: &AppState, pal: &Palette, light_mode: bool) {
+    if app.messages.is_empty() && !app.is_generating {
+        render_welcome(f, area, app, pal, light_mode);
+        return;
+    }
+
+    let inner = Rect {
+        x: area.x.saturating_add(2),
+        y: area.y,
+        width: area.width.saturating_sub(4).max(20),
+        height: area.height,
+    };
+
+    let mut lines: Vec<Line> = Vec::new();
+    let wrap_w = inner.width.saturating_sub(4).max(16) as usize;
+    let accent = active_accent(app, pal);
+
+    for msg in &app.messages {
+        lines.push(Line::raw(""));
+        match msg.role {
+            MessageRole::User => {
+                lines.push(Line::from(vec![
+                    Span::styled("┃ ", Style::default().fg(pal.user_cyan).add_modifier(Modifier::BOLD)),
+                    Span::styled("you", Style::default().fg(pal.user_cyan).add_modifier(Modifier::BOLD)),
+                ]));
+                for wl in wrap_text(&msg.content, wrap_w) {
+                    lines.push(Line::from(vec![
+                        Span::styled("┃ ", Style::default().fg(pal.user_cyan)),
+                        Span::styled(wl, Style::default().fg(pal.fg)),
+                    ]));
+                }
+            }
+            MessageRole::Assistant => {
+                let rail_col = msg.accent_hint.unwrap_or(accent);
+                let mut hdr = vec![
+                    Span::styled("┃ ", Style::default().fg(rail_col).add_modifier(Modifier::BOLD)),
+                    Span::styled(
+                        msg.model_label.clone(),
+                        Style::default().fg(rail_col).add_modifier(Modifier::BOLD),
+                    ),
+                ];
+                if let Some(meta) = &msg.meta_line {
+                    hdr.push(Span::styled(format!("  {meta}"), Style::default().fg(pal.fg_dim)));
+                }
+                lines.push(Line::from(hdr));
+
+                // Split optional <think>...</think> reasoning from main answer cleanly
+                let (think_part, answer_part) = split_thinking(&msg.content);
+                if let Some(th) = think_part {
+                    if app.show_thinking {
+                        lines.push(Line::from(vec![
+                            Span::styled("┆ ", Style::default().fg(pal.nanbeige_gold)),
+                            Span::styled("reasoning", Style::default().fg(pal.nanbeige_gold).add_modifier(Modifier::ITALIC)),
+                        ]));
+                        for wl in wrap_text(th.trim(), wrap_w) {
+                            lines.push(Line::from(vec![
+                                Span::styled("┆ ", Style::default().fg(pal.rule)),
+                                Span::styled(wl, Style::default().fg(pal.fg_muted).add_modifier(Modifier::ITALIC)),
+                            ]));
+                        }
+                    } else {
+                        let tok_est = th.split_whitespace().count();
+                        lines.push(Line::from(vec![
+                            Span::styled("┆ ", Style::default().fg(pal.rule)),
+                            Span::styled(
+                                format!("reasoning collapsed (~{tok_est} words · Ctrl+T to expand)"),
+                                Style::default().fg(pal.fg_dim).add_modifier(Modifier::ITALIC),
+                            ),
+                        ]));
+                    }
+                }
+
+                for wl in wrap_text(answer_part.trim_start(), wrap_w) {
+                    lines.push(Line::from(vec![
+                        Span::styled("┃ ", Style::default().fg(rail_col)),
+                        Span::styled(wl, Style::default().fg(pal.fg)),
+                    ]));
+                }
+            }
+            MessageRole::System => {
+                for wl in wrap_text(&msg.content, wrap_w) {
+                    lines.push(Line::from(vec![
+                        Span::styled("· ", Style::default().fg(pal.governor_coral)),
+                        Span::styled(wl, Style::default().fg(pal.fg_muted)),
+                    ]));
+                }
+            }
+        }
+    }
+
+    // Live streaming / diffusion crystallization block!
+    if app.is_generating {
+        lines.push(Line::raw(""));
+        let model_name = app
+            .loaded_model
+            .as_ref()
+            .map(|m| m.model_name.as_str())
+            .unwrap_or("engine");
+
+        let mut hdr = vec![
+            Span::styled("┃ ", Style::default().fg(accent).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                format!("{} {} ", braille_spinner(app.clock.tick), model_name),
+                Style::default().fg(accent).add_modifier(Modifier::BOLD),
+            ),
+        ];
+        if let Some(m) = &app.loaded_model {
+            if m.is_diffusion {
+                hdr.push(Span::styled(
+                    format!(
+                        "block #{} · step {}/{} · {}x loop",
+                        app.live_diffusion_block + 1,
+                        app.live_diffusion_step,
+                        m.block_size,
+                        app.basil_loops_effective(m)
+                    ),
+                    Style::default().fg(pal.fg_muted),
+                ));
+            } else if m.n_loops > 1 {
+                hdr.extend(nanbeige_loop_pulse(&app.clock, m.n_loops, pal));
+            } else {
+                hdr.push(Span::styled("streaming", Style::default().fg(pal.fg_muted)));
+            }
+        }
+        lines.push(Line::from(hdr));
+
+        if !app.streaming_text.is_empty() {
+            let (think_part, answer_part) = split_thinking(&app.streaming_text);
+            if let Some(th) = think_part {
+                if app.show_thinking {
+                    for wl in wrap_text(th.trim(), wrap_w) {
+                        lines.push(Line::from(vec![
+                            Span::styled("┆ ", Style::default().fg(pal.nanbeige_gold)),
+                            Span::styled(wl, Style::default().fg(pal.fg_muted).add_modifier(Modifier::ITALIC)),
+                        ]));
+                    }
+                } else {
+                    lines.push(Line::from(vec![
+                        Span::styled("┆ ", Style::default().fg(pal.nanbeige_gold)),
+                        Span::styled("thinking… (Ctrl+T to peek)", Style::default().fg(pal.fg_dim).add_modifier(Modifier::ITALIC)),
+                    ]));
+                }
+            }
+            for wl in wrap_text(answer_part.trim_start(), wrap_w) {
+                lines.push(Line::from(vec![
+                    Span::styled("┃ ", Style::default().fg(accent)),
+                    Span::styled(wl, Style::default().fg(pal.fg)),
+                ]));
+            }
+        }
+
+        // Basil-1B Live 32-token Diffusion Crystallization strip!
+        if !app.live_diff_tokens.is_empty() {
+            let (heat, preview) = basil_crystallization_spans(
+                &app.live_diff_tokens,
+                &app.live_diff_conf,
+                &app.live_diff_frozen,
+                &app.clock,
+                pal,
+            );
+            let mut hline = vec![
+                Span::styled("┃ ", Style::default().fg(pal.basil_lime)),
+                Span::styled("denoise ", Style::default().fg(pal.fg_dim)),
+            ];
+            hline.extend(heat);
+            lines.push(Line::from(hline));
+
+            let mut pline = vec![Span::styled("┃ ", Style::default().fg(pal.basil_lime))];
+            pline.extend(preview);
+            lines.push(Line::from(pline));
+        }
+    }
+
+    lines.push(Line::raw(""));
+
+    let total_lines = lines.len() as u16;
+    let visible = inner.height;
+    let max_scroll = total_lines.saturating_sub(visible);
+    let scroll = if app.auto_scroll {
+        max_scroll
+    } else {
+        app.scroll_offset.min(max_scroll)
+    };
+
+    f.render_widget(
+        Paragraph::new(lines)
+            .scroll((scroll, 0))
+            .style(Style::default().bg(pal.bg)),
+        inner,
+    );
+}
+
+fn render_welcome(f: &mut Frame, area: Rect, app: &AppState, pal: &Palette, light_mode: bool) {
+    let vpad = area.height.saturating_sub(14) / 2;
+    let mut lines: Vec<Line> = Vec::new();
+    for _ in 0..vpad {
+        lines.push(Line::raw(""));
+    }
+
+    // Minimalist kinetic wave ribbon
+    lines.push(Line::from(kinetic_ribbon_spans(&app.clock, 34, light_mode)).alignment(Alignment::Center));
+    lines.push(Line::raw(""));
+
+    // Chromatic brand wordmark + subtitle
+    let mut title = brand_wordmark_spans(&app.clock, light_mode);
+    title.push(Span::styled("  ", Style::default()));
+    title.push(Span::styled("v0.1", Style::default().fg(pal.fg_dim)));
+    lines.push(Line::from(title).alignment(Alignment::Center));
+    lines.push(
+        Line::from(Span::styled(
+            "local C++20/Rust edge chat engine · Basil-1B diffusion & Nanbeige4.3-3B looped",
+            Style::default().fg(pal.fg_muted),
+        ))
+        .alignment(Alignment::Center),
+    );
+    lines.push(Line::raw(""));
+
+    // Live hardware profile line (real measured numbers from this CPU!)
+    let hw_line = format!(
+        "{} · {}c/{}t {} · {:.1}/{:.1} GiB RAM",
+        short_cpu_name(&app.cpu.model_name),
+        app.cpu.physical_cores,
+        app.cpu.logical_cores,
+        app.cpu.simd_badge(),
+        app.cpu.avail_ram_bytes as f64 / 1e9,
+        app.cpu.total_ram_bytes as f64 / 1e9,
+    );
+    lines.push(
+        Line::from(Span::styled(hw_line, Style::default().fg(pal.user_cyan))).alignment(Alignment::Center),
+    );
+    lines.push(Line::raw(""));
+
+    // Active / available model quick status
+    if let Some(m) = &app.loaded_model {
+        let accent = active_accent(app, pal);
+        lines.push(
+            Line::from(vec![
+                Span::styled("ready  ", Style::default().fg(pal.mint).add_modifier(Modifier::BOLD)),
+                Span::styled(m.model_name.clone(), Style::default().fg(accent).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    format!("  ({} · {} ctx · {} KV)", m.quant_label, m.active_context, if m.kv_quant == 1 { "Q8_0" } else { "F16" }),
+                    Style::default().fg(pal.fg_muted),
+                ),
+            ])
+            .alignment(Alignment::Center),
+        );
+    } else if !app.local_models.is_empty() {
+        lines.push(
+            Line::from(vec![
+                Span::styled(
+                    format!("{} local model(s) ready — type ", app.local_models.len()),
+                    Style::default().fg(pal.fg_muted),
+                ),
+                Span::styled("/models", Style::default().fg(pal.basil_lime).add_modifier(Modifier::BOLD)),
+                Span::styled(" to load", Style::default().fg(pal.fg_muted)),
+            ])
+            .alignment(Alignment::Center),
+        );
+    } else {
+        lines.push(
+            Line::from(vec![
+                Span::styled("Type ", Style::default().fg(pal.fg_muted)),
+                Span::styled("/models", Style::default().fg(pal.basil_lime).add_modifier(Modifier::BOLD)),
+                Span::styled(" or ", Style::default().fg(pal.fg_muted)),
+                Span::styled("/pull basil-1b", Style::default().fg(pal.nanbeige_gold).add_modifier(Modifier::BOLD)),
+                Span::styled(" to download an edge model from HuggingFace", Style::default().fg(pal.fg_muted)),
+            ])
+            .alignment(Alignment::Center),
+        );
+    }
+
+    lines.push(Line::raw(""));
+    lines.push(
+        Line::from(vec![
+            Span::styled("/models", Style::default().fg(pal.basil_lime)),
+            Span::styled(" hub & pull   ", Style::default().fg(pal.fg_dim)),
+            Span::styled("/ctx", Style::default().fg(pal.governor_coral)),
+            Span::styled(" dynamic context   ", Style::default().fg(pal.fg_dim)),
+            Span::styled("/think", Style::default().fg(pal.nanbeige_gold)),
+            Span::styled(" reasoning   ", Style::default().fg(pal.fg_dim)),
+            Span::styled("/theme", Style::default().fg(pal.user_cyan)),
+            Span::styled(" palette", Style::default().fg(pal.fg_dim)),
+        ])
+        .alignment(Alignment::Center),
+    );
+
+    f.render_widget(Paragraph::new(lines).style(Style::default().bg(pal.bg)), area);
+}
+
+fn render_composer(f: &mut Frame, area: Rect, app: &AppState, pal: &Palette, light_mode: bool) {
+    let accent = active_accent(app, pal);
+    let mut rows = vec![Constraint::Length(1)];
+    if app.active_download.is_some() {
+        rows.push(Constraint::Length(1));
+    }
+    rows.push(Constraint::Length(1));
+    rows.push(Constraint::Length(1));
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(rows)
+        .split(area);
+
+    // 1. Animated top accent hairline
+    f.render_widget(
+        Paragraph::new(Line::from(composer_rule_spans(
+            area.width as usize,
+            app.is_generating || app.active_download.is_some(),
+            accent,
+            &app.clock,
+            light_mode,
+            pal,
+        ))),
+        chunks[0],
+    );
+
+    let mut next_idx = 1;
+    // Optional animated download / quantization bar
+    if let Some(dl) = &app.active_download {
+        let pct = if dl.total_bytes > 0 {
+            (dl.downloaded_bytes as f64 / dl.total_bytes as f64).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let bar_w = 22usize;
+        let filled = (pct * bar_w as f64).round() as usize;
+        let line = Line::from(vec![
+            Span::styled(format!(" {} ", braille_spinner(app.clock.tick)), Style::default().fg(pal.user_cyan)),
+            Span::styled(format!("{} ", dl.file_name), Style::default().fg(pal.fg)),
+            Span::styled("█".repeat(filled), Style::default().fg(pal.basil_lime)),
+            Span::styled("░".repeat(bar_w.saturating_sub(filled)), Style::default().fg(pal.rule)),
+            Span::styled(
+                format!(
+                    " {:>3.0}% · {:.1} MB/s",
+                    pct * 100.0,
+                    dl.speed_mb_s
+                ),
+                Style::default().fg(pal.fg_muted),
+            ),
+        ]);
+        f.render_widget(Paragraph::new(line), chunks[next_idx]);
+        next_idx += 1;
+    }
+
+    // 2. Clean floating input line
+    let prompt_glyph = if app.is_generating { braille_spinner(app.clock.tick) } else { "❯" };
+    let input_line = if app.input.is_empty() {
+        Line::from(vec![
+            Span::styled(format!(" {prompt_glyph} "), Style::default().fg(accent).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                if app.is_generating {
+                    "generating… press Esc or Ctrl+C to stop"
+                } else {
+                    "Ask anything, or type /models · /pull · /ctx · /help"
+                },
+                Style::default().fg(pal.fg_dim),
+            ),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled(format!(" {prompt_glyph} "), Style::default().fg(accent).add_modifier(Modifier::BOLD)),
+            Span::styled(app.input.clone(), Style::default().fg(pal.fg)),
+            Span::styled("▎", Style::default().fg(accent)),
+        ])
+    };
+    f.render_widget(Paragraph::new(input_line), chunks[next_idx]);
+
+    // 3. Quiet bottom hint strip (adapts cleanly to compact 80-col and wide terminals)
+    let think_tag = if app.governor.enable_thinking { "think:on" } else { "think:off" };
+    let compact = area.width < 92;
+    let hint_line = Line::from(vec![
+        Span::styled("   ", Style::default()),
+        Span::styled(think_tag, Style::default().fg(pal.nanbeige_gold)),
+        Span::styled(" · ", Style::default().fg(pal.fg_dim)),
+        Span::styled(app.theme_mode.name(), Style::default().fg(pal.fg_dim)),
+        Span::styled(" · ", Style::default().fg(pal.fg_dim)),
+        Span::styled(
+            if compact {
+                "Enter send · ^M models · ^T think · ^C quit"
+            } else {
+                "Enter send · Ctrl+M models · Ctrl+T toggle think · /search HF · Ctrl+C quit"
+            },
+            Style::default().fg(pal.fg_dim),
+        ),
+    ]);
+    f.render_widget(Paragraph::new(hint_line), chunks[next_idx + 1]);
+}
+
+fn render_modal(f: &mut Frame, area: Rect, app: &AppState, pal: &Palette, light_mode: bool) {
+    let mw = area.width.saturating_sub(8).clamp(52, 98);
+    let mh = area.height.saturating_sub(6).clamp(16, 30);
+    let modal = Rect {
+        x: area.x + (area.width.saturating_sub(mw)) / 2,
+        y: area.y + (area.height.saturating_sub(mh)) / 2,
+        width: mw,
+        height: mh,
+    };
+
+    f.render_widget(Clear, modal);
+
+    let title = match app.modal {
+        ModalMode::Models => " Models & HuggingFace Hub ",
+        ModalMode::Help => " FreakyChat Commands & Shortcuts ",
+        ModalMode::None => "",
+    };
+
+    let block = Block::default()
+        .title(Span::styled(title, Style::default().fg(pal.basil_lime).add_modifier(Modifier::BOLD)))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(pal.user_cyan))
+        .style(Style::default().bg(pal.surface))
+        .padding(Padding::horizontal(1));
+    let inner = block.inner(modal);
+    f.render_widget(block, modal);
+
+    match app.modal {
+        ModalMode::Models => render_models_modal(f, inner, app, pal, light_mode),
+        ModalMode::Help => render_help_modal(f, inner, pal),
+        ModalMode::None => {}
+    }
+}
+
+fn render_models_modal(f: &mut Frame, area: Rect, app: &AppState, pal: &Palette, _light_mode: bool) {
+    let w = area.width as usize;
+    let wide = w >= 78;
+    let mut lines: Vec<Line> = Vec::new();
+    lines.push(Line::from(vec![
+        Span::styled("↑/↓", Style::default().fg(pal.user_cyan).add_modifier(Modifier::BOLD)),
+        Span::styled(" select  ", Style::default().fg(pal.fg_dim)),
+        Span::styled("Enter", Style::default().fg(pal.basil_lime).add_modifier(Modifier::BOLD)),
+        Span::styled(" load/pull  ", Style::default().fg(pal.fg_dim)),
+        Span::styled("Esc", Style::default().fg(pal.governor_coral).add_modifier(Modifier::BOLD)),
+        Span::styled(" close  ", Style::default().fg(pal.fg_dim)),
+        Span::styled("/pull <repo>", Style::default().fg(pal.nanbeige_gold)),
+    ]));
+    lines.push(Line::raw(""));
+
+    // Section 1: Installed local models
+    lines.push(Line::from(Span::styled(
+        "INSTALLED LOCALLY",
+        Style::default().fg(pal.mint).add_modifier(Modifier::BOLD),
+    )));
+    if app.local_models.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  none yet — select an edge model below to pull from HuggingFace",
+            Style::default().fg(pal.fg_dim),
+        )));
+    } else {
+        for (i, lm) in app.local_models.iter().enumerate() {
+            let sel = app.modal_selected == i;
+            let row_bg = if sel { pal.rule } else { pal.surface };
+            let prefix = if sel { " ▸ " } else { "   " };
+            let name_style = if sel {
+                Style::default().fg(pal.basil_lime).bg(row_bg).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(pal.fg).bg(row_bg)
+            };
+            let mut spans = vec![
+                Span::styled(prefix, Style::default().fg(pal.basil_lime).bg(row_bg)),
+                Span::styled(format!("{:<24}", truncate_str(&lm.display_name, 24)), name_style),
+                Span::styled(format!(" {:<9}", lm.quant_label), Style::default().fg(pal.nanbeige_gold).bg(row_bg)),
+                Span::styled(
+                    format!(" {:>5.2} GiB", lm.size_bytes as f64 / 1e9),
+                    Style::default().fg(pal.user_cyan).bg(row_bg),
+                ),
+            ];
+            if wide {
+                spans.push(Span::styled(
+                    format!("  {}", truncate_str(&lm.arch_tag, w.saturating_sub(48))),
+                    Style::default().fg(pal.fg_dim).bg(row_bg),
+                ));
+            }
+            lines.push(Line::from(spans));
+        }
+    }
+
+    lines.push(Line::raw(""));
+    lines.push(Line::from(Span::styled(
+        "CURATED RYZEN 5 EDGE CATALOG (HUGGINGFACE)",
+        Style::default().fg(pal.nanbeige_gold).add_modifier(Modifier::BOLD),
+    )));
+
+    let offset = app.local_models.len();
+    for (j, cat) in app.catalog.iter().enumerate() {
+        let idx = offset + j;
+        let sel = app.modal_selected == idx;
+        let row_bg = if sel { pal.rule } else { pal.surface };
+        let prefix = if sel { " ▸ " } else { "   " };
+        let col = if cat.id.starts_with("basil") {
+            pal.basil_lime
+        } else if cat.id.starts_with("nanbeige") {
+            pal.nanbeige_gold
+        } else {
+            pal.user_cyan
+        };
+        let style = if sel {
+            Style::default().fg(col).bg(row_bg).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(pal.fg).bg(row_bg)
+        };
+        let mut spans = vec![
+            Span::styled(prefix, Style::default().fg(col).bg(row_bg)),
+            Span::styled(format!("{:<24}", truncate_str(&cat.display_name, 24)), style),
+            Span::styled(format!(" {:<9}", cat.quant_label), Style::default().fg(col).bg(row_bg)),
+            Span::styled(
+                format!(" ~{:>3.1}G RAM", cat.est_ram_mb as f64 / 1024.0),
+                Style::default().fg(pal.fg_muted).bg(row_bg),
+            ),
+        ];
+        if wide {
+            spans.push(Span::styled(
+                format!("  {}", truncate_str(&cat.repo_id, w.saturating_sub(49))),
+                Style::default().fg(pal.fg_dim).bg(row_bg),
+            ));
+        }
+        lines.push(Line::from(spans));
+        if sel {
+            lines.push(Line::from(vec![
+                Span::raw("     "),
+                Span::styled(
+                    truncate_str(&format!("{} · {}", cat.repo_id, cat.tagline), w.saturating_sub(6)),
+                    Style::default().fg(pal.fg_muted).add_modifier(Modifier::ITALIC),
+                ),
+            ]));
+        }
+    }
+
+    if let Some(insp) = &app.last_hf_inspect {
+        lines.push(Line::raw(""));
+        render_inspect_lines(&mut lines, insp, pal);
+    }
+
+    f.render_widget(Paragraph::new(lines), area);
+}
+
+fn truncate_str(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn render_inspect_lines(lines: &mut Vec<Line<'static>>, insp: &HfInspectResult, pal: &Palette) {
+    let col = match &insp.compat {
+        Compatibility::Optimal => pal.basil_lime,
+        Compatibility::Compatible => pal.user_cyan,
+        Compatibility::Heavy => pal.nanbeige_gold,
+        Compatibility::Incompatible(_) => pal.governor_coral,
+    };
+    lines.push(Line::from(vec![
+        Span::styled("HF INSPECT: ", Style::default().fg(pal.user_cyan).add_modifier(Modifier::BOLD)),
+        Span::styled(insp.repo_id.clone(), Style::default().fg(pal.fg).add_modifier(Modifier::BOLD)),
+        Span::styled(format!("  [{}]", insp.compat.label()), Style::default().fg(col).add_modifier(Modifier::BOLD)),
+    ]));
+    lines.push(Line::from(vec![
+        Span::raw("  "),
+        Span::styled(
+            format!("{} · ~{} MB download · ~{} MB RAM", insp.arch_name, insp.est_download_mb, insp.est_ram_mb),
+            Style::default().fg(pal.fg_muted),
+        ),
+    ]));
+}
+
+fn render_help_modal(f: &mut Frame, area: Rect, pal: &Palette) {
+    let items = [
+        ("/models", "Open local models & curated Ryzen 5 HuggingFace catalog"),
+        ("/pull <id|owner/repo>", "Check compatibility & download a model from HuggingFace"),
+        ("/inspect <owner/repo>", "Inspect HuggingFace repo compatibility for your CPU/RAM"),
+        ("/ctx <tokens|compact|auto>", "Adjust dynamic context window or trigger RoPE KV compaction"),
+        ("/think [on|off]", "Toggle <think> reasoning mode (Basil-1B & Nanbeige4.3-3B)"),
+        ("/mode <fast|balanced|stepwise>", "Set Basil-1B diffusion block-commit mode"),
+        ("/loops <1..4>", "Tune Basil-1B core loop depth (4=max quality, 2=turbo)"),
+        ("/quant <q4|q8|bf16>", "Select Basil-1B FCQ quantization tier"),
+        ("/threads <n>", "Set Zen3 CPU worker threads (default: physical core count)"),
+        ("/bench", "Run C++20 AVX2/FMA/F16C kernel self-test & throughput benchmark"),
+        ("/theme", "Cycle color theme (prism-ink · native-term · daylight)"),
+        ("/clear", "Clear conversation & KV cache"),
+        ("/quit", "Exit FreakyChat"),
+    ];
+    let mut lines = vec![
+        Line::from(Span::styled(
+            "Minimalist local chat engine — press Esc to return",
+            Style::default().fg(pal.fg_muted),
+        )),
+        Line::raw(""),
+    ];
+    for (cmd, desc) in items {
+        lines.push(Line::from(vec![
+            Span::styled(format!("  {:<30}", cmd), Style::default().fg(pal.basil_lime).add_modifier(Modifier::BOLD)),
+            Span::styled(desc, Style::default().fg(pal.fg)),
+        ]));
+    }
+    f.render_widget(Paragraph::new(lines), area);
+}
+
+fn split_thinking(text: &str) -> (Option<&str>, &str) {
+    if let Some(start) = text.find("<think>") {
+        let after_open = &text[start + "<think>".len()..];
+        if let Some(end) = after_open.find("</think>") {
+            let think = &after_open[..end];
+            let ans = &after_open[end + "</think>".len()..];
+            return (Some(think), ans);
+        }
+        return (Some(after_open), "");
+    }
+    (None, text)
+}
+
+fn wrap_text(text: &str, width: usize) -> Vec<String> {
+    if text.is_empty() {
+        return vec![];
+    }
+    let mut out = Vec::new();
+    for raw_line in text.lines() {
+        if raw_line.is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        let mut cur = String::new();
+        for word in raw_line.split_inclusive(' ') {
+            if !cur.is_empty() && cur.width() + word.width() > width {
+                out.push(cur.trim_end().to_string());
+                cur.clear();
+            }
+            if word.width() > width {
+                for ch in word.chars() {
+                    if cur.width() + 1 >= width {
+                        out.push(cur);
+                        cur = String::new();
+                    }
+                    cur.push(ch);
+                }
+            } else {
+                cur.push_str(word);
+            }
+        }
+        if !cur.is_empty() {
+            out.push(cur.trim_end().to_string());
+        }
+    }
+    out
+}
+
+fn fmt_k(n: i32) -> String {
+    if n >= 1000 {
+        format!("{:.1}k", n as f64 / 1000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+fn short_cpu_name(full: &str) -> String {
+    full.replace(" with Radeon Graphics", "")
+        .replace("(R)", "")
+        .replace("(TM)", "")
+        .trim()
+        .to_string()
+}
