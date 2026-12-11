@@ -238,17 +238,27 @@ fn notice_text(notice: &Notice) -> String {
     }
 }
 
-/// How large the cache may grow now, given free memory. Resizing allocates the new cache
-/// before it frees the old one, so the whole new size has to fit beside the reserve.
-fn grow_limit(eng: &Engine, info: &ModelInfo) -> usize {
+/// Cache bytes per token of the loaded model, and the memory free right now.
+fn kv_budget(eng: &Engine) -> Option<(u64, u64)> {
     let capacity = eng.kv_capacity().max(0) as u64;
     if capacity == 0 {
-        return 0;
+        return None;
     }
     let per_token = (eng.kv_bytes() / capacity).max(1);
     let avail = (HostTelemetry::sample().avail_ram_gb * (1u64 << 30) as f64) as u64;
-    let affordable = (avail.saturating_sub(RAM_RESERVE_BYTES) / per_token) as usize;
-    let limit = affordable.min(AUTO_CTX_CEILING).min(info.max_context.max(0) as usize);
+    Some((per_token, avail))
+}
+
+/// The largest cache, in tokens, that fits in `avail` bytes beside the reserve. Resizing
+/// allocates the new cache before it frees the old one, so the whole new size has to fit.
+fn affordable_ctx(per_token: u64, avail: u64) -> usize {
+    (avail.saturating_sub(RAM_RESERVE_BYTES) / per_token.max(1)) as usize
+}
+
+/// How large the cache may grow now, given free memory.
+fn grow_limit(eng: &Engine, info: &ModelInfo) -> usize {
+    let Some((per_token, avail)) = kv_budget(eng) else { return 0 };
+    let limit = affordable_ctx(per_token, avail).min(AUTO_CTX_CEILING).min(info.max_context.max(0) as usize);
     limit / CTX_STEP * CTX_STEP
 }
 
@@ -296,6 +306,19 @@ impl Worker {
             WorkerCmd::TrimKv { keep_tokens } => self.trim(keep_tokens),
             WorkerCmd::ResizeKv { new_ctx, kv_quant } => {
                 let Some(l) = &mut self.loaded else { return };
+                // An oversized cache is refused up front: the allocation would get the whole app killed.
+                if let Some((per_token, avail)) = kv_budget(&l.engine)
+                    && usize::try_from(new_ctx).is_ok_and(|n| n > affordable_ctx(per_token, avail))
+                {
+                    let fits = affordable_ctx(per_token, avail) / CTX_STEP * CTX_STEP;
+                    self.send(WorkerEvent::Error(format!(
+                        "A context of {new_ctx} tokens needs {:.1} GB of memory and only {:.1} GB can be spared. The largest that fits now is {fits}.",
+                        per_token as f64 * new_ctx as f64 / (1u64 << 30) as f64,
+                        avail.saturating_sub(RAM_RESERVE_BYTES) as f64 / (1u64 << 30) as f64,
+                    )));
+                    self.send_kv();
+                    return;
+                }
                 match l.engine.kv_resize(new_ctx, kv_quant) {
                     Ok(_) => {
                         l.info = l.engine.info();
@@ -752,6 +775,23 @@ fn remove_if_present(path: &Path) -> Result<()> {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e).with_context(|| format!("removing {}", path.display())),
+    }
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+
+    #[test]
+    fn a_resize_that_exceeds_free_memory_is_not_affordable() {
+        // Q8 cache of the looped 3B model: about 93 KB per token.
+        let per_token = 93 * 1024;
+        let avail = RAM_RESERVE_BYTES + (4u64 << 30);
+        let fits = affordable_ctx(per_token, avail);
+        assert!((40_000..50_000).contains(&fits), "4 GB spare holds about 45k tokens, got {fits}");
+        assert!(131_072 > fits, "a 128k context must be refused");
+        assert_eq!(affordable_ctx(per_token, RAM_RESERVE_BYTES / 2), 0, "below the reserve nothing fits");
+        assert_eq!(affordable_ctx(0, avail), (avail - RAM_RESERVE_BYTES) as usize, "a zero size is treated as one byte");
     }
 }
 

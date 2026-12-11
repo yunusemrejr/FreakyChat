@@ -1379,4 +1379,38 @@ Answer.
         }
     }
 
+    /// A window dragged to any size while a reply streams, with wide, combining and emoji
+    /// text in the chat and a long multi-line draft: no size may panic.
+    #[test]
+    fn every_window_size_renders_a_busy_chat_without_panic() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut app = AppState::new(crate::ffi::CpuInfo::detect());
+        for (role, text) in [
+            (MessageRole::User, "Merhaba İstanbul'dan 你好 😀 e\u{301}\u{301} ʼn"),
+            (MessageRole::Assistant, "<think>\nçok düşün 思考中 🤔\n</think>\n\n```rust\nfn main() { println!(\"界\"); }\n```\n- liste\n\n| a | b |\n|---|---|\n| 1 | 界 |"),
+            (MessageRole::System, "Context full: dropped the 2 oldest turns (300 tokens) from the model's memory"),
+        ] {
+            app.messages.push(crate::tui::app::ChatMessage { role, model_label: "Nanbeige4.3-3B".into(), content: text.into(), meta_line: Some("12 tok · 3.1 tok/s".into()), accent_hint: None });
+        }
+        app.streaming_text = "<think>\nhalf a thought 界🙂".into();
+        app.is_generating = true;
+        app.live_diff_tokens = vec!["a".into(), "界".into(), "·".into(), "😀".into()];
+        app.live_diff_conf = vec![0.9, 0.2, 0.0, 1.0];
+        app.live_diff_frozen = vec![1, 0, 0, 1];
+        app.input.insert_str(&format!("draft 界\n{}\n\n😀 end", "x".repeat(300)));
+        app.input.left();
+        app.input.left();
+        let sizes = (1u16..=24).chain([30, 40, 59, 60, 79, 80, 91, 92, 118, 200]).flat_map(|w| [1u16, 2, 3, 4, 5, 8, 12, 24, 36, 70].map(move |h| (w, h)));
+        for (width, height) in sizes {
+            for modal in [ModalMode::None, ModalMode::Help, ModalMode::Models] {
+                app.modal = modal;
+                let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                    terminal.draw(|f| render_app(f, &app)).unwrap();
+                }));
+                assert!(drawn.is_ok(), "rendering panicked at {width}x{height} with modal {modal:?}");
+            }
+        }
+    }
+
 }

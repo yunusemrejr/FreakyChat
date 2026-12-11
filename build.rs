@@ -12,6 +12,7 @@ fn main() {
     println!("cargo:rerun-if-changed=engine/src/basil_engine.hpp");
     println!("cargo:rerun-if-changed=engine/src/basil_engine.cpp");
     println!("cargo:rerun-if-changed=engine/src/freaky_c_api.cpp");
+    println!("cargo:rerun-if-env-changed=FREAKY_SANITIZE");
 
     let mut build = cc::Build::new();
     build
@@ -41,6 +42,31 @@ fn main() {
             build.flag("-mavx2").flag("-mfma").flag("-mf16c");
         } else {
             build.flag("-march=native");
+        }
+    }
+
+    // Opt-in debugging build, e.g. FREAKY_SANITIZE=address,undefined: instruments the
+    // engine and links the sanitizer runtimes into every Rust binary. Use a separate
+    // CARGO_TARGET_DIR; unset, the flags above are the whole build.
+    let sanitize = env::var("FREAKY_SANITIZE").unwrap_or_default();
+    if !sanitize.is_empty() {
+        let kinds: Vec<&str> = sanitize.split(',').collect();
+        let known = kinds.iter().all(|k| matches!(*k, "address" | "undefined" | "leak" | "thread"));
+        assert!(known, "FREAKY_SANITIZE takes a comma list of address, undefined, leak, thread; got {sanitize:?}");
+        build
+            .flag(&format!("-fsanitize={sanitize}"))
+            .flag("-fno-omit-frame-pointer")
+            .flag("-g");
+        // rustc links with -nodefaultlibs, so the runtimes are named here. Run the binaries
+        // with ASAN_OPTIONS=verify_asan_link_order=0.
+        for kind in &kinds {
+            let runtime = match *kind {
+                "address" => "asan",
+                "undefined" => "ubsan",
+                "leak" => "lsan",
+                _ => "tsan",
+            };
+            println!("cargo:rustc-link-lib={runtime}");
         }
     }
 

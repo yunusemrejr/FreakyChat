@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# yc: drive the real TUI in tmux for crash hunts, with the owner's chats untouched. Subcommands: start <binary> [args..] | send <text> | key <tmux keys..> | wait <regex> [secs=120] | shot | rss | alive | stop
+set -uo pipefail
+S="${FC_SESSION:-fc-crash}"
+DATA="${FC_DATA:-/tmp/fc-crash-data}"
+cmd="${1:-}"; shift || true
+case "$cmd" in
+start)
+    bin="$1"; shift
+    mkdir -p "$DATA/freakychat"
+    ln -sfn "$HOME/.local/share/freakychat/models" "$DATA/freakychat/models"
+    tmux kill-session -t "$S" 2>/dev/null || true; rm -f "$DATA/exit-code"
+    # The lock keeps one model process alive across all helpers; it is held until the app exits.
+    tmux new-session -d -s "$S" -x "${FC_COLS:-118}" -y "${FC_ROWS:-36}" \
+        "env XDG_DATA_HOME=$DATA TERM=xterm-256color COLORTERM=truecolor flock /tmp/freakychat-model.lock nice -n 5 $bin $*; echo EXIT_CODE=\$? > $DATA/exit-code; sleep 600"
+    ;;
+send)  tmux send-keys -t "$S" -l -- "$1"; tmux send-keys -t "$S" Enter ;;
+key)   tmux send-keys -t "$S" "$@" ;;
+shot)  tmux capture-pane -t "$S" -p ;;
+alive) tmux has-session -t "$S" 2>/dev/null && ! [ -s "$DATA/exit-code" ] ;;
+rss)   ps -o pid,rss,vsz,pcpu,nlwp,cmd -C freakychat | cut -c1-120; free -m | sed -n 2p ;;
+wait)
+    re="$1"; secs="${2:-120}"; end=$((SECONDS + secs))
+    while [ $SECONDS -lt $end ]; do
+        if tmux capture-pane -t "$S" -p | grep -qE -- "$re"; then exit 0; fi
+        [ -s "$DATA/exit-code" ] && { echo "process exited: $(cat "$DATA/exit-code")"; exit 2; }
+        sleep 2
+    done
+    echo "timeout waiting for: $re"; exit 1
+    ;;
+stop)  tmux kill-session -t "$S" 2>/dev/null; rm -f "$DATA/exit-code" ;;
+*) echo "usage: tui-drive start|send|key|wait|shot|rss|alive|stop" >&2; exit 64 ;;
+esac

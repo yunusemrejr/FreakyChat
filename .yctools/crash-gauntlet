@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+# yc: scripted TUI gauntlet for crash hunts (needs a built binary and the model lock). Args: <nanbeige|basil> [binary=target/release/freakychat]; log in /tmp/fc-crash-<model>.log
+set -u
+cd "$(dirname "$0")/.."
+which="${1:?nanbeige|basil}"
+bin="${2:-$PWD/target/release/freakychat}"
+D="$PWD/.yctools/tui-drive"
+L="/tmp/fc-crash-$which.log"
+PASTE=/tmp/fc-crash-paste.txt
+: > "$L"
+log() { echo "=== $(date +%T) $*" >> "$L"; }
+snap() { "$D" shot | sed 's/[[:space:]]*$//' | grep -v '^$' | tail -"${1:-12}" >> "$L"; "$D" rss >> "$L"; }
+check() { "$D" alive || { log "PROCESS DIED: $(cat /tmp/fc-crash-data/exit-code 2>/dev/null)"; "$D" shot >> "$L"; exit 1; }; }
+idle() { "$D" wait 'Ask anything, or type' "${1:-300}" >> "$L" 2>&1; check; }
+say() { log "send: $1"; "$D" send "$1"; sleep 2; }
+turn() { say "$1"; idle "${2:-300}"; snap 10; }
+cmd() { say "$1"; sleep 2; check; snap 6; }
+
+python3 -I - <<'EOF'
+import random
+random.seed(7)
+words = "model context cache token layer attention kernel thread memory prompt reply turn engine matrix vector quantized block decode prefill window shift".split()
+out = []
+for i in range(520):
+    out.append(f"Note {i}: the " + " ".join(random.choice(words) for _ in range(random.randint(8, 16))) + ".")
+open("/tmp/fc-crash-paste.txt", "w").write("Summarise in one sentence:\n" + "\n".join(out))
+EOF
+
+log "start $which"
+"$D" start "$bin" -m "$which"
+"$D" wait 'Loaded ' 600 >> "$L" 2>&1 || { log "no model loaded"; snap 20; exit 1; }
+check; snap 8
+
+cmd "/max 64"
+cmd "/think off"
+turn "hi"
+turn "Merhaba, nasılsın? Türkçe konuşalım: İstanbul'un en güzel semti hangisi? 你好 😀🙂"
+log "empty input"; "$D" key Enter Enter; sleep 1; check
+cmd "/think on"
+turn "What is 17*23? Think briefly, then answer."
+cmd "/regen"; idle 300; snap 10
+cmd "/think off"
+
+log "Esc during generation"
+cmd "/max 512"
+say "Write a long story about a dragon and a lighthouse."
+sleep 8; "$D" key Escape; sleep 3; check; idle 120; snap 10
+log "Ctrl+C during generation then keep using the app"
+say "Write a long poem about the sea."
+sleep 8; "$D" key C-c; sleep 3; check; idle 120; snap 10
+turn "ok, say hello in one short sentence"
+
+log "threads while generating, then idle"
+say "Count slowly from one to forty in words."
+sleep 5; "$D" send "/threads 3"; sleep 2; check; snap 5
+"$D" key Escape; idle 120
+cmd "/threads 3"
+cmd "/threads 12"
+
+log "terminal resize while streaming"
+say "Explain in detail how a CPU cache works."
+sleep 6; tmux resize-window -t fc-crash -x 60 -y 20; sleep 3; check
+tmux resize-window -t fc-crash -x 20 -y 8; sleep 3; check; snap 8
+tmux resize-window -t fc-crash -x 118 -y 36; sleep 2
+"$D" key Escape; idle 120
+
+log "long paste, Esc during prefill"
+cmd "/max 64"
+tmux load-buffer "$PASTE"; tmux paste-buffer -p -t fc-crash; sleep 2; "$D" key Enter
+sleep 12; "$D" key Escape; sleep 3; check; idle 300; snap 10
+log "long paste, completed"
+tmux paste-buffer -p -t fc-crash; sleep 2; "$D" key Enter
+idle 900; snap 12
+cmd "/ctx"
+
+log "ctx trim, resize below used, restore"
+cmd "/ctx trim"
+cmd "/ctx 256"
+turn "hello again"
+cmd "/ctx 4096"
+turn "and again, shortly"
+
+log "eviction at a small fixed context (auto off)"
+cmd "/ctx auto"
+cmd "/ctx 512"
+cmd "/max 64"
+for i in 1 2 3 4 5 6; do turn "Question $i: name one animal and one color, very briefly." 240; done
+cmd "/ctx"
+log "growth with auto on"
+cmd "/ctx auto"
+for i in 1 2 3 4; do turn "Round $i: list four fruits." 240; done
+cmd "/ctx"
+
+log "save / sessions / clear / load"
+cmd "/save gauntlet"
+cmd "/sessions"
+cmd "/clear"
+cmd "/load gauntlet"
+turn "continue from where we were: one more fruit?"
+cmd "/regen"; idle 300; snap 10
+
+log "model switch via the picker"
+"$D" key C-o; sleep 2; snap 14
+"$D" key Down Enter; "$D" wait 'Loaded ' 600 >> "$L" 2>&1; check; snap 8
+turn "hi from the other model" 400
+"$D" key C-o; sleep 1; "$D" key Up Enter; "$D" wait 'Loaded ' 600 >> "$L" 2>&1; check; snap 8
+turn "and back again" 400
+
+log "quit mid-generation, then resume"
+say "Write a very long essay about rivers."
+sleep 6; "$D" key C-c; sleep 1; "$D" key C-c; sleep 12
+"$D" alive && { log "still alive after quit"; snap 10; } || log "exit: $(cat /tmp/fc-crash-data/exit-code 2>/dev/null)"
+"$D" stop
+log "resume run"
+"$D" start "$bin" --resume
+"$D" wait 'Loaded ' 600 >> "$L" 2>&1; check; snap 14
+turn "after resume: say ok" 400
+"$D" key C-c; sleep 2; "$D" key C-c; sleep 6
+log "final exit: $(cat /tmp/fc-crash-data/exit-code 2>/dev/null)"
+"$D" stop
+log "done"

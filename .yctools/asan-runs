@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# yc: run short headless chats of both models under the AddressSanitizer+UBSan build (cargo build --release with FREAKY_SANITIZE=address,undefined CARGO_TARGET_DIR=target/asan first). Log: /tmp/fc-crash-asan-runs.log
+set -u
+cd "$(dirname "$0")/.."
+B="$PWD/target/asan/release/freakychat"
+[ -x "$B" ] || { echo "build the sanitizer binary first"; exit 1; }
+export ASAN_OPTIONS=verify_asan_link_order=0:detect_leaks=0:halt_on_error=1
+export UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=0
+L=/tmp/fc-crash-asan-runs.log
+: > "$L"
+run() {
+    echo "=== $*" >> "$L"
+    timeout 900 nice -n 5 "$B" run "$@" >> "$L" 2>&1
+    echo "--- exit $?" >> "$L"
+}
+run nanbeige-4.3-3b-q4 --prompt "Say hello in five words." --max-tokens 24 --no-think --temp 0
+run nanbeige-4.3-3b-q4 --prompt "What is 6 times 7? Think briefly." --max-tokens 64
+run basil-1b --prompt "Say hello in five words." --max-tokens 32 --no-think --temp 0
+run basil-1b --prompt "What is 6 times 7?" --max-tokens 48
+run basil-1b --prompt "Say hello." --max-tokens 32 --quant q8 --mode stepwise --loops 2 --temp 0
+echo "=== done" >> "$L"

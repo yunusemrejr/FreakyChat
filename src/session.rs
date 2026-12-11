@@ -311,11 +311,16 @@ impl Session {
                 // Short answer: drop it from the cache too and refill it exactly next turn.
                 self.kv_len = self.kv_len.min(cut_start);
             } else {
-                if let Err(e) = kv.remove_range(cut_start, cut_end) {
-                    self.invalidate();
-                    return Err(e);
+                // The last generated token is not forwarded into the cache yet: a cut that
+                // reaches it ends at the cache's edge, not past it.
+                let cached_end = cut_end.min(self.kv_len);
+                if cached_end > cut_start {
+                    if let Err(e) = kv.remove_range(cut_start, cached_end) {
+                        self.invalidate();
+                        return Err(e);
+                    }
+                    self.kv_len -= cached_end - cut_start;
                 }
-                self.kv_len -= cut_end - cut_start;
             }
             reply.drain(a..b);
         }
@@ -471,7 +476,12 @@ mod tests {
 
         /// One full turn. Returns the number of tokens the engine had to prefill.
         fn turn(&mut self, user: Vec<i32>, generated: &[i32]) -> usize {
-            let p = self.prepare(user).expect("turn fits");
+            self.try_turn(user, generated).expect("turn fits")
+        }
+
+        /// A turn, or `None` when the message does not fit the context.
+        fn try_turn(&mut self, user: Vec<i32>, generated: &[i32]) -> Option<usize> {
+            let p = self.prepare(user).ok()?;
             let prefilled = self.kv.generate(&p, generated);
             let think = ThinkTokens { open: THINK_OPEN, close: THINK_CLOSE, is_blank: &|t| t == BLANK };
             let used = self.kv.tokens.len();
@@ -484,7 +494,7 @@ mod tests {
                 self.turns.push((text, true));
             }
             self.check();
-            prefilled
+            Some(prefilled)
         }
 
         fn check(&self) {
@@ -630,6 +640,80 @@ mod tests {
         chat.turns.push((vec![1], true));
         let p = chat.prepare(user(5, 10)).unwrap();
         assert_eq!(p.prefix_keep, 0);
+    }
+
+    /// Long random conversations with every operation the app has (replies with and without
+    /// reasoning, stops, regeneration, /clear, /ctx resize and trim, engine failures, small
+    /// contexts with and without growth): the mirror must equal the cache after each step and
+    /// the engine's preconditions must hold. A failing seed is printed.
+    #[test]
+    fn random_conversations_keep_the_mirror_equal_to_the_cache() {
+        for seed in 1..=40u64 {
+            let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            let mut next = |n: u64| {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng % n
+            };
+            let mut chat = Chat::new(256 * (1 + next(3) as usize));
+            chat.grow_limit = if next(2) == 0 { 0 } else { 1280 };
+            for step in 0..120 {
+                let what = format!("seed {seed} step {step}");
+                let (user_len, think_len, answer_len) = (1 + next(120) as usize, next(30) as usize, next(40) as usize);
+                match next(100) {
+                    0..=69 => {
+                        let generated = match next(6) {
+                            0 => answer(step, think_len, answer_len),
+                            1 => vec![THINK_OPEN, 5000, 5001],
+                            2 => Vec::new(),
+                            3 => vec![3000 + step],
+                            _ => answer(step, think_len / 2, answer_len),
+                        };
+                        // An empty reply is a stop before the first token: the cache holds the prompt only.
+                        if generated.is_empty() {
+                            if let Ok(p) = chat.prepare(user(step, user_len)) {
+                                chat.kv.generate(&p, &[]);
+                                let used = chat.kv.tokens.len();
+                                assert!(!chat.session.record_reply(&mut chat.kv, &p, &OPEN, used, &[], None).unwrap(), "{what}");
+                                chat.check();
+                            }
+                        } else {
+                            chat.try_turn(user(step, user_len), &generated);
+                        }
+                    }
+                    70..=77 => {
+                        let keep = next(400) as usize;
+                        chat.session.trim_to(&mut chat.kv, keep).unwrap();
+                        chat.check();
+                    }
+                    78..=85 => {
+                        let cap = 256 * (1 + next(5) as usize);
+                        chat.kv.resize(cap).unwrap();
+                        chat.session.after_resize(chat.kv.tokens.len());
+                        chat.check();
+                    }
+                    86..=93 => {
+                        // Regenerate: the last exchange is dropped and asked again in a new epoch.
+                        let keep = chat.turns.len().saturating_sub(2);
+                        chat.turns.truncate(keep);
+                        chat.epoch += 1;
+                        chat.try_turn(user(step, user_len), &answer(step, think_len, answer_len));
+                    }
+                    94..=96 => {
+                        chat.turns.clear();
+                        chat.epoch += 1;
+                        chat.session.reset();
+                        chat.kv.tokens.clear();
+                    }
+                    _ => {
+                        chat.session.invalidate();
+                        chat.kv.tokens.clear();
+                    }
+                }
+                assert!(chat.kv.tokens.len() <= chat.kv.cap, "{what}: cache overflows its capacity");
+            }
+        }
     }
 
     #[test]
