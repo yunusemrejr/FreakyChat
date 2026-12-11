@@ -284,12 +284,15 @@ impl Session {
         kv_used: usize,
         generated: &[i32],
         think: Option<&ThinkTokens>,
+        canonical: Option<(Vec<i32>, bool)>,
     ) -> Result<bool> {
         let prompt_len = prepared.prompt.len();
         let reply_start = prompt_len - assistant_open.len();
         if generated.is_empty() || kv_used < prompt_len {
             // Stopped during prefill, or before the first token: no reply turn.
-            self.kv_len = kv_used.min(reply_start);
+            let keep = kv_used.min(reply_start);
+            self.kv_len = kv_used;
+            self.remove_cached(kv, keep, kv_used)?;
             return Ok(false);
         }
         if kv_used > prompt_len + generated.len() {
@@ -302,33 +305,49 @@ impl Session {
         reply.extend_from_slice(generated);
         self.kv_len = kv_used;
 
-        if let Some(think) = think
+        let mut reply_open = true;
+        if let Some((canonical, open)) = canonical {
+            reply_open = open;
+            let shared = reply.iter().zip(&canonical).take_while(|(a, b)| a == b).count();
+            // If canonicalization needs only an in-place deletion, retain a long answer.
+            // Otherwise refill the changed suffix on the next turn, including any new tokens.
+            let deletion = reply.len().saturating_sub(canonical.len());
+            let rest = reply.get(shared + deletion..);
+            let can_cut = deletion > 0 && rest == Some(&canonical[shared..])
+                && (deletion <= EMPTY_THINK_MAX || self.kv_len.saturating_sub(reply_start + shared + deletion) >= EXACT_REFILL_BELOW);
+            let end = if can_cut { reply_start + shared + deletion } else { self.kv_len };
+            self.remove_cached(kv, reply_start + shared, end)?;
+            reply = canonical;
+        } else if let Some(think) = think
             && let Some((a, b)) = think_cut(&reply, assistant_open.len(), think)
         {
             let (cut_start, cut_end) = (reply_start + a, reply_start + b);
             let cached_answer = self.kv_len.saturating_sub(cut_end);
-            if cached_answer < EXACT_REFILL_BELOW && cut_end - cut_start > EMPTY_THINK_MAX {
+            let end = if cached_answer < EXACT_REFILL_BELOW && b - a > EMPTY_THINK_MAX {
                 // Short answer: drop it from the cache too and refill it exactly next turn.
-                self.kv_len = self.kv_len.min(cut_start);
-            } else {
-                // The last generated token is not forwarded into the cache yet: a cut that
-                // reaches it ends at the cache's edge, not past it.
-                let cached_end = cut_end.min(self.kv_len);
-                if cached_end > cut_start {
-                    if let Err(e) = kv.remove_range(cut_start, cached_end) {
-                        self.invalidate();
-                        return Err(e);
-                    }
-                    self.kv_len -= cached_end - cut_start;
-                }
-            }
+                self.kv_len
+            } else { cut_end };
+            // The final generated token may not be cached; remove_cached clamps to the fill.
+            self.remove_cached(kv, cut_start, end)?;
             reply.drain(a..b);
         }
 
         self.turns.push(Turn { tokens: reply, assistant: true });
-        self.reply_open = true;
+        self.reply_open = reply_open;
         self.synced_turns += 1;
         Ok(true)
+    }
+
+    fn remove_cached(&mut self, kv: &mut dyn KvStore, start: usize, end: usize) -> Result<()> {
+        let end = end.min(self.kv_len);
+        if start < end {
+            if let Err(e) = kv.remove_range(start, end) {
+                self.invalidate();
+                return Err(e);
+            }
+            self.kv_len -= end - start;
+        }
+        Ok(())
     }
 
     /// Evict the oldest turns until at most `keep_tokens` remain. Returns (turns, tokens) dropped.
@@ -485,7 +504,7 @@ mod tests {
             let prefilled = self.kv.generate(&p, generated);
             let think = ThinkTokens { open: THINK_OPEN, close: THINK_CLOSE, is_blank: &|t| t == BLANK };
             let used = self.kv.tokens.len();
-            let recorded = self.session.record_reply(&mut self.kv, &p, &OPEN, used, generated, Some(&think)).unwrap();
+            let recorded = self.session.record_reply(&mut self.kv, &p, &OPEN, used, generated, Some(&think), None).unwrap();
             if recorded {
                 // The UI stores the reply text with reasoning stripped, closed like any turn.
                 let mut text: Vec<i32> = OPEN.to_vec();
@@ -500,7 +519,8 @@ mod tests {
         fn check(&self) {
             let flat = self.session.flat();
             let n = self.session.kv_len();
-            assert!(n <= self.kv.tokens.len() && n <= flat.len());
+            assert_eq!(n, self.kv.tokens.len(), "mirror and engine must have the same length");
+            assert!(n <= flat.len());
             assert_eq!(&self.kv.tokens[..n], &flat[..n], "mirror must equal the cache");
         }
     }
@@ -544,10 +564,26 @@ mod tests {
     fn short_answers_are_refilled_exactly_instead_of_kept() {
         let mut chat = Chat::new(4096);
         chat.turn(user(1, 10), &answer(1, 30, 5));
-        assert_eq!(chat.kv.removals, 0);
+        assert_eq!(chat.kv.removals, 1);
         let second = chat.turn(user(2, 10), &answer(2, 30, 5));
         // The first reply's opener stays cached; its answer is prefilled again.
         assert_eq!(second, 5 + CLOSE.len() + 10 + OPEN.len());
+    }
+
+    #[test]
+    fn canonical_history_keeps_empty_think_from_both_generation_modes() {
+        let mut chat = Chat::new(1024);
+        let closed = [90, 91, THINK_OPEN, BLANK, BLANK, THINK_CLOSE, BLANK, 900, 901];
+        for generated in [&closed[OPEN.len()..], &[THINK_OPEN, BLANK, 500, THINK_CLOSE, BLANK, 900, 901][..]] {
+            let p = chat.prepare(user(1, 10)).unwrap();
+            chat.kv.generate(&p, generated);
+            let used = chat.kv.tokens.len();
+            assert!(chat.session.record_reply(&mut chat.kv, &p, &OPEN, used, generated, None, Some((closed.to_vec(), true))).unwrap());
+            assert_eq!(chat.session.turns.last().unwrap().tokens, closed);
+            assert_eq!(chat.kv.tokens.len(), p.prompt.len() + if generated.contains(&500) { 2 } else { 6 });
+            chat.turns.push(([closed.as_slice(), &CLOSE].concat(), true));
+            chat.check();
+        }
     }
 
     #[test]
@@ -615,6 +651,24 @@ mod tests {
     }
 
     #[test]
+    fn failed_removal_after_an_empty_generation_invalidates_the_mirror() {
+        let mut chat = Chat::new(4096);
+        chat.turn(user(1, 10), &answer(1, 0, 60));
+        // The whole prompt was prefilled, then the reply ended before its first token.
+        let p = chat.prepare(user(2, 10)).unwrap();
+        chat.kv.tokens = p.prompt.clone();
+        chat.kv.fail_remove = true;
+        let used = chat.kv.tokens.len();
+        assert!(chat.session.record_reply(&mut chat.kv, &p, &OPEN, used, &[], None, None).is_err());
+        // The cache still holds the reply opener, so the mirror must not claim it was cut.
+        assert_eq!(chat.session.kv_len(), 0);
+        chat.kv.fail_remove = false;
+        chat.kv.tokens.clear();
+        chat.turns.push((vec![1], true));
+        assert_eq!(chat.prepare(user(3, 10)).unwrap().prefix_keep, 0);
+    }
+
+    #[test]
     fn stop_during_prefill_and_engine_errors_keep_the_mirror_safe() {
         let mut chat = Chat::new(4096);
         chat.turn(user(1, 10), &answer(1, 0, 60));
@@ -622,7 +676,7 @@ mod tests {
         let p = chat.prepare(user(2, 30)).unwrap();
         let half = p.prefix_keep + 10;
         chat.kv.tokens = p.prompt[..half].to_vec();
-        assert!(!chat.session.record_reply(&mut chat.kv, &p, &OPEN, half, &[], None).unwrap());
+        assert!(!chat.session.record_reply(&mut chat.kv, &p, &OPEN, half, &[], None, None).unwrap());
         chat.check();
         assert_eq!(chat.session.kv_len(), half);
         // The next message continues from the partial prefill.
@@ -634,7 +688,7 @@ mod tests {
         chat.kv.generate(&p, &answer(4, 30, 60));
         let think = ThinkTokens { open: THINK_OPEN, close: THINK_CLOSE, is_blank: &|t| t == BLANK };
         let used = chat.kv.tokens.len();
-        assert!(chat.session.record_reply(&mut chat.kv, &p, &OPEN, used, &answer(4, 30, 60), Some(&think)).is_err());
+        assert!(chat.session.record_reply(&mut chat.kv, &p, &OPEN, used, &answer(4, 30, 60), Some(&think), None).is_err());
         assert_eq!(chat.session.kv_len(), 0);
         chat.kv.fail_remove = false;
         chat.turns.push((vec![1], true));
@@ -675,7 +729,7 @@ mod tests {
                             if let Ok(p) = chat.prepare(user(step, user_len)) {
                                 chat.kv.generate(&p, &[]);
                                 let used = chat.kv.tokens.len();
-                                assert!(!chat.session.record_reply(&mut chat.kv, &p, &OPEN, used, &[], None).unwrap(), "{what}");
+                                assert!(!chat.session.record_reply(&mut chat.kv, &p, &OPEN, used, &[], None, None).unwrap(), "{what}");
                                 chat.check();
                             }
                         } else {

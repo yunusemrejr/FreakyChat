@@ -10,9 +10,26 @@ start)
     mkdir -p "$DATA/freakychat"
     ln -sfn "$HOME/.local/share/freakychat/models" "$DATA/freakychat/models"
     tmux kill-session -t "$S" 2>/dev/null || true; rm -f "$DATA/exit-code"
-    # The lock keeps one model process alive across all helpers; it is held until the app exits.
-    tmux new-session -d -s "$S" -x "${FC_COLS:-118}" -y "${FC_ROWS:-36}" \
-        "env XDG_DATA_HOME=$DATA TERM=xterm-256color COLORTERM=truecolor flock /tmp/freakychat-model.lock nice -n 5 $bin $*; echo EXIT_CODE=\$? > $DATA/exit-code; sleep 600"
+    # Check memory after taking the lock; a queued run may start under different load.
+    tmux new-session -d -s "$S" -x "${FC_COLS:-118}" -y "${FC_ROWS:-36}" bash -c '
+        export XDG_DATA_HOME="$1" TERM=xterm-256color COLORTERM=truecolor
+        shift
+        flock -w 30 /tmp/freakychat-model.lock bash -c '\''
+            free -g
+            read -r label total used free shared cache available < <(free -b | grep "^Mem:")
+            if [[ ! $available =~ ^[0-9]+$ ]] || (( available < 12 * 1024 * 1024 * 1024 )); then
+                printf "Model check needs at least 12 GiB of available memory.\n" >&2
+                exit 75
+            fi
+            if pgrep -x llama-server >/dev/null || pgrep -x freakychat >/dev/null; then
+                printf "Another model process is running.\n" >&2
+                exit 75
+            fi
+            exec nice -n 10 "$@"
+        '\'' tui-drive "$@"
+        printf "EXIT_CODE=%s\n" "$?" > "$XDG_DATA_HOME/exit-code"
+        sleep 600
+    ' tui-drive "$DATA" "$bin" "$@"
     ;;
 send)  tmux send-keys -t "$S" -l -- "$1"; tmux send-keys -t "$S" Enter ;;
 key)   tmux send-keys -t "$S" "$@" ;;

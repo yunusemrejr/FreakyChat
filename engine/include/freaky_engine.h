@@ -33,9 +33,9 @@ typedef enum FreakyBasilQuant {
 } FreakyBasilQuant;
 
 typedef enum FreakyBasilMode {
-    FREAKY_BASIL_MODE_FAST = 0,      // Confidence-gated multi-token parallel commit (3-5x faster)
-    FREAKY_BASIL_MODE_BALANCED = 1,  // Tighter threshold multi-token commit
-    FREAKY_BASIL_MODE_STEPWISE = 2   // Exact 1-token-per-step reference denoising
+    FREAKY_BASIL_MODE_FAST = 0,      // Reference "gated_of": entropy-bounded free commits + verified drafts
+    FREAKY_BASIL_MODE_BALANCED = 1,  // Reference "gated_of_nofree": verified drafts only
+    FREAKY_BASIL_MODE_STEPWISE = 2   // Reference "stepwise": one token per pass
 } FreakyBasilMode;
 
 typedef struct FreakyCpuInfo {
@@ -86,7 +86,7 @@ typedef struct FreakyGenParams {
     uint64_t seed;
     int32_t basil_mode;       // FreakyBasilMode
     int32_t basil_loops;      // 0 = model default (4), or 1..4 for turbo tuning
-    float basil_conf_thresh;  // 0.0 = preset default
+    float basil_conf_thresh;  // Unused: the reference samplers take no confidence threshold (keep 0.0)
     int32_t stop_tokens[8];
     int32_t n_stop_tokens;
     const uint8_t* cancel_flag; // Optional; nonzero aborts AR generation. Access atomically.

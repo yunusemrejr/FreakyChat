@@ -70,6 +70,8 @@ pub struct BuiltPrompt {
     pub prefilled_think: bool,
 }
 
+pub const TEMPLATE_FALLBACK: &str = "Using the built-in chat format: the model's template could not be reused.";
+
 /// Token pieces of a chat format; see [`FreakyTokenizer::chat_pieces`].
 pub struct ChatPieces {
     pub head: Vec<i32>,
@@ -77,6 +79,71 @@ pub struct ChatPieces {
     pub assistant_close: Vec<i32>,
     pub prefilled_think: bool,
     pub stop_ids: Vec<i32>,
+}
+
+#[derive(Debug)]
+pub struct ChatFormat {
+    head: Vec<i32>,
+    user: TurnWrapper,
+    assistant: TurnWrapper,
+    generation: [Vec<i32>; 2],
+    prefilled_think: bool,
+}
+
+#[derive(Debug)]
+struct TurnWrapper {
+    open: String,
+    close: String,
+    trim: bool,
+}
+
+impl TurnWrapper {
+    fn encode(&self, tok: &FreakyTokenizer, content: &str) -> Vec<i32> {
+        let content = if self.trim { content.trim() } else { content };
+        // Encode across text boundaries so newline/space merges match the full template.
+        if !tok.special_tokens.iter().any(|(special, _)| content.contains(special)) {
+            return tok.encode_markup(&format!("{}{content}{}", self.open, self.close), false, false);
+        }
+        // As in the fallback format, control delimiters written by a user stay literal.
+        let mut ids = tok.encode_markup(&self.open, false, false);
+        ids.extend(tok.encode_plain(content));
+        ids.extend(tok.encode_markup(&self.close, false, false));
+        ids
+    }
+}
+
+impl ChatFormat {
+    pub fn encode_turn(&self, tok: &FreakyTokenizer, turn: &ChatTurn, is_basil: bool) -> Vec<i32> {
+        match turn.role.as_str() {
+            "user" => self.user.encode(tok, &turn.content),
+            "assistant" => self.assistant.encode(tok, &turn.content),
+            _ => tok.encode_turn(turn, is_basil),
+        }
+    }
+
+    pub fn history_think(&self) -> bool {
+        self.assistant.open.contains("<think>") && self.assistant.open.contains("</think>")
+    }
+
+    pub fn history_reply(&self, tok: &FreakyTokenizer, text: &str) -> (Vec<i32>, bool) {
+        let reply = self.assistant.encode(tok, text);
+        let suffix = tok.encode_markup(&self.assistant.close, false, false);
+        match reply.strip_suffix(suffix.as_slice()) {
+            Some(open) => (open.to_vec(), true),
+            // A merged answer/closer token cannot be split without changing token IDs.
+            None => (reply, false),
+        }
+    }
+
+    pub fn pieces(&self, tok: &FreakyTokenizer, enable_thinking: bool) -> ChatPieces {
+        ChatPieces {
+            head: self.head.clone(),
+            assistant_open: self.generation[usize::from(enable_thinking)].clone(),
+            assistant_close: tok.encode_markup(&self.assistant.close, false, false),
+            prefilled_think: enable_thinking && self.prefilled_think,
+            stop_ids: tok.chat_stop_ids(),
+        }
+    }
 }
 
 enum ChatStyle {
@@ -475,6 +542,11 @@ impl FreakyTokenizer {
         let bos_id = token_to_id.get("<|im_start|>").copied().unwrap_or(2);
         let eos_id = token_to_id.get("<|im_end|>").copied().unwrap_or(3);
         let pad_id = token_to_id.get("<|pad|>").copied().unwrap_or(1);
+        let config_path = path.with_file_name("tokenizer_config.json");
+        let chat_template = fs::read_to_string(config_path).ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|config| config["chat_template"].as_str().map(str::to_owned))
+            .unwrap_or_default();
 
         let (byte_to_char, char_to_byte) = build_gpt2_byte_tables();
         Ok(Self {
@@ -492,7 +564,7 @@ impl FreakyTokenizer {
             pad_id,
             add_bos: false,
             add_space_prefix: false,
-            chat_template: String::new(),
+            chat_template,
             byte_to_char,
             char_to_byte,
             split_re: Self::pretok_regex(),
@@ -516,6 +588,14 @@ impl FreakyTokenizer {
 
     /// Encode text recognizing special/control tokens
     pub fn encode(&self, text: &str, add_special_bos: bool) -> Vec<i32> {
+        self.encode_markup(text, add_special_bos, self.add_space_prefix)
+    }
+
+    pub fn encode_without_prefix(&self, text: &str) -> Vec<i32> {
+        self.encode_markup(text, false, false)
+    }
+
+    fn encode_markup(&self, text: &str, add_special_bos: bool, add_space_prefix: bool) -> Vec<i32> {
         let mut out = Vec::new();
         if add_special_bos && self.add_bos {
             out.push(self.bos_id);
@@ -540,7 +620,7 @@ impl FreakyTokenizer {
                 if pos > 0 {
                     let chunk = &rest[..pos];
                     let ids = match self.kind {
-                        TokenizerKind::SentencePiece | TokenizerKind::Unigram => self.encode_sentencepiece(chunk, is_first_piece && self.add_space_prefix),
+                        TokenizerKind::SentencePiece | TokenizerKind::Unigram => self.encode_sentencepiece(chunk, is_first_piece && add_space_prefix),
                         TokenizerKind::ByteLevelBpe => self.encode_byte_bpe(chunk),
                     };
                     out.extend(ids);
@@ -550,7 +630,7 @@ impl FreakyTokenizer {
                 is_first_piece = false;
             } else {
                 let ids = match self.kind {
-                    TokenizerKind::SentencePiece | TokenizerKind::Unigram => self.encode_sentencepiece(rest, is_first_piece && self.add_space_prefix),
+                    TokenizerKind::SentencePiece | TokenizerKind::Unigram => self.encode_sentencepiece(rest, is_first_piece && add_space_prefix),
                     TokenizerKind::ByteLevelBpe => self.encode_byte_bpe(rest),
                 };
                 out.extend(ids);
@@ -831,16 +911,12 @@ impl FreakyTokenizer {
     /// generation left open. A prompt is `head + turns + assistant_open`, so a conversation
     /// can be extended turn by turn without re-encoding what is already in the KV cache.
     pub fn chat_pieces(&self, is_basil: bool, enable_thinking: bool) -> ChatPieces {
-        let mut stop_ids = Vec::new();
-        for name in ["<|im_end|>", "<|eot_id|>", "<|endoftext|>"] {
-            if let Some(id) = self.token_id(name) { stop_ids.push(id); }
-        }
         let mut pieces = ChatPieces {
             head: Vec::new(),
             assistant_open: Vec::new(),
             assistant_close: Vec::new(),
             prefilled_think: false,
-            stop_ids,
+            stop_ids: self.chat_stop_ids(),
         };
         match self.chat_style(is_basil) {
             ChatStyle::ChatMl { start, end } => {
@@ -873,6 +949,109 @@ impl FreakyTokenizer {
         pieces
     }
 
+    fn chat_stop_ids(&self) -> Vec<i32> {
+        ["<|im_end|>", "<|eot_id|>", "<|endoftext|>"]
+            .iter().filter_map(|name| self.token_id(name)).collect()
+    }
+
+    pub fn compile_chat(&self) -> Result<ChatFormat> {
+        self.compile_chat_with_system(None)
+    }
+
+    pub fn compile_chat_with_system(&self, system: Option<&str>) -> Result<ChatFormat> {
+        use minijinja::{Environment, Error, ErrorKind, context};
+
+        if let Some(system) = system {
+            anyhow::ensure!(!system.trim().is_empty(), "The system prompt cannot be empty.");
+            anyhow::ensure!(!self.special_tokens.iter().any(|(token, _)| !token.is_empty() && system.contains(token.as_str())),
+                "The system prompt cannot contain model control tokens.");
+        }
+
+        anyhow::ensure!(!self.chat_template.trim().is_empty(), "missing chat template");
+        let mut env = Environment::new();
+        env.set_fuel(Some(50_000));
+        // Match Hugging Face's Jinja whitespace rules. Otherwise a newline after the
+        // final block can make a completed turn cease to be a prefix of the next prompt.
+        env.set_trim_blocks(true);
+        env.set_lstrip_blocks(true);
+        env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+        env.add_function("raise_exception", |message: String| -> std::result::Result<String, Error> {
+            Err(Error::new(ErrorKind::InvalidOperation, message))
+        });
+        env.add_template("chat", &self.chat_template)?;
+        let template = env.get_template("chat")?;
+        let turn = |role: &str, content: &str| serde_json::json!({"role": role, "content": content});
+        let messages = [turn("user", "sentinelUserAlpha"), turn("assistant", "sentinelAnswerBeta"),
+            turn("user", "sentinelUserGamma"), turn("assistant", "sentinelAnswerDelta"), turn("user", "sentinelUserEpsilon")];
+        let system_turn = system.map(|content| turn("system", content));
+        let render = |messages: &[serde_json::Value], add_generation_prompt, enable_thinking| {
+            let messages: Vec<_> = system_turn.iter().chain(messages).collect();
+            template.render(context!(messages, add_generation_prompt, enable_thinking, preserve_thinking => false,
+                bos_token => self.id_to_token.get(self.bos_id as usize).map(String::as_str).unwrap_or(""),
+                eos_token => self.id_to_token.get(self.eos_id as usize).map(String::as_str).unwrap_or("")))
+        };
+        let unsupported = || anyhow::anyhow!("chat template has non-reusable turn wrappers");
+        let one = render(&messages[..1], false, false)?;
+        let two = render(&messages[..2], false, false)?;
+        let three = render(&messages[..3], false, false)?;
+        let five = render(&messages, false, false)?;
+        let (first_open, user_close) = one.split_once("sentinelUserAlpha").ok_or_else(unsupported)?;
+        let (assistant_open, assistant_close) = two.strip_prefix(&one)
+            .and_then(|s| s.split_once("sentinelAnswerBeta")).ok_or_else(unsupported)?;
+        let (user_open, second_close) = three.strip_prefix(&two)
+            .and_then(|s| s.split_once("sentinelUserGamma")).ok_or_else(unsupported)?;
+        anyhow::ensure!(second_close == user_close, "chat template changes the user turn wrapper");
+        let head = first_open.strip_suffix(user_open).ok_or_else(unsupported)?;
+        anyhow::ensure!(system.is_none_or(|text| head.contains(text.trim())),
+            "The chat template did not preserve the system prompt.");
+        let off = render(&messages, true, false)?;
+        let on = render(&messages, true, true)?;
+        let off_suffix = off.strip_prefix(&five).ok_or_else(unsupported)?;
+        let on_suffix = on.strip_prefix(&five).ok_or_else(unsupported)?;
+        anyhow::ensure!(!off_suffix.is_empty() && !on_suffix.is_empty(), "chat template has no generation prompt");
+        let padded = [turn("user", " \n sentinelUserAlpha \t "),
+            turn("assistant", " \t sentinelAnswerBeta \n "), messages[2].clone()];
+        let padded_render = render(&padded, false, false)?;
+        let mut user = TurnWrapper { open: user_open.into(), close: user_close.into(), trim: false };
+        let mut assistant = TurnWrapper { open: assistant_open.into(), close: assistant_close.into(), trim: false };
+        let probe = |wrapper: &TurnWrapper, sample: &serde_json::Value, rest: &str| -> Result<bool> {
+            let content = sample["content"].as_str().unwrap();
+            for trim in [false, true] {
+                let content = if trim { content.trim() } else { content };
+                if rest.starts_with(&format!("{}{content}{}", wrapper.open, wrapper.close)) {
+                    return Ok(trim);
+                }
+            }
+            Err(unsupported())
+        };
+        let user_render = padded_render.strip_prefix(head).ok_or_else(unsupported)?;
+        user.trim = probe(&user, &padded[0], user_render)?;
+        let user_text = padded[0]["content"].as_str().unwrap();
+        let user_text = if user.trim { user_text.trim() } else { user_text };
+        let assistant_render = user_render.strip_prefix(&format!("{}{user_text}{}", user.open, user.close)).ok_or_else(unsupported)?;
+        assistant.trim = probe(&assistant, &padded[1], assistant_render)?;
+        let generation = [self.encode_markup(off_suffix, false, false), self.encode_markup(on_suffix, false, false)];
+        let prefilled_think = self.token_id("<think>").zip(self.token_id("</think>")).is_some_and(|(open, close)| {
+            generation[1].iter().rev().find(|&&id| id == open || id == close) == Some(&open)
+        });
+        let format = ChatFormat { head: self.encode(head, false), user, assistant, generation, prefilled_think };
+        for thinking in [false, true] {
+            for sample in [&messages[..1], &messages[..], &padded[..]] {
+                let mut ids = format.head.clone();
+                for m in sample {
+                    ids.extend(format.encode_turn(self, &ChatTurn {
+                        role: m["role"].as_str().unwrap().into(),
+                        content: m["content"].as_str().unwrap().into(),
+                    }, false));
+                }
+                ids.extend(&format.generation[usize::from(thinking)]);
+                let full = render(sample, true, thinking)?;
+                anyhow::ensure!(ids == self.encode(&full, false), "chat template token boundaries cannot be reused");
+            }
+        }
+        Ok(format)
+    }
+
     /// Whether the model's chat template opens the reply with `<think>\n` when thinking is on.
     fn template_prefills_think(&self) -> bool {
         let generation = self.chat_template.rsplit_once("if add_generation_prompt").map(|(_, section)| section).unwrap_or(&self.chat_template);
@@ -891,10 +1070,18 @@ impl FreakyTokenizer {
         is_basil: bool,
         enable_thinking: bool,
     ) -> BuiltPrompt {
-        let pieces = self.chat_pieces(is_basil, enable_thinking);
+        let format = self.compile_chat().ok();
+        self.compose_chat(turns, is_basil, enable_thinking, format.as_ref())
+    }
+
+    pub fn compose_chat(&self, turns: &[ChatTurn], is_basil: bool, enable_thinking: bool, format: Option<&ChatFormat>) -> BuiltPrompt {
+        let pieces = format.map_or_else(
+            || self.chat_pieces(is_basil, enable_thinking),
+            |f| f.pieces(self, enable_thinking),
+        );
         let mut tokens = pieces.head;
         for t in turns {
-            tokens.extend(self.encode_turn(t, is_basil));
+            tokens.extend(format.map_or_else(|| self.encode_turn(t, is_basil), |f| f.encode_turn(self, t, is_basil)));
         }
         tokens.extend(pieces.assistant_open);
         BuiltPrompt { tokens, stop_ids: pieces.stop_ids, prefilled_think: pieces.prefilled_think }
@@ -951,6 +1138,80 @@ mod tests {
         let off = tok.build_chat_prompt(&[], true, false);
         assert!(!off.prefilled_think);
         assert!(tok.decode(&off.tokens).ends_with("assistant\n<think>\n\n</think>\n\n"));
+    }
+
+    const TEST_CHAT: &str = r#"{{- '<|im_start|>system\nDefault.<|im_end|>\n' -}}
+        {%- for m in messages -%}
+        {{- '<|im_start|>' + m.get('role') + '\n' -}}
+        {%- if m.role == 'assistant' %}{{- '<think>\n\n</think>\n\n' -}}{% endif -%}
+        {{- m.content + '<|im_end|>\n' -}}
+        {%- endfor -%}
+        {%- if add_generation_prompt %}{{- '<|im_start|>assistant\n<think>\n' -}}
+        {%- if not enable_thinking %}{{- '\n</think>\n\n' -}}{% endif -%}{% endif -%}"#;
+
+    #[test]
+    fn reusable_wrappers_preserve_the_template_and_reject_dynamic_layouts() {
+        let tok = byte_tokenizer(TEST_CHAT);
+        let format = tok.compile_chat().unwrap();
+        assert!(format.history_think());
+        assert_eq!(format.head, tok.encode("<|im_start|>system\nDefault.<|im_end|>\n", false));
+        assert_eq!(format.generation[0], tok.encode("<|im_start|>assistant\n<think>\n\n</think>\n\n", false));
+        let compact = TEST_CHAT.replace("assistant\\n<think>\\n'", "assistant\\n<think>'");
+        assert!(byte_tokenizer(&compact).compile_chat().unwrap().prefilled_think);
+        let trimmed_template = TEST_CHAT.replace("m.content +", "(m.content|trim) +");
+        let trimmed = byte_tokenizer(&trimmed_template).compile_chat().unwrap();
+        assert!(trimmed.user.trim && trimmed.assistant.trim);
+        assert!(!format.user.trim && !format.assistant.trim);
+        let dynamic = TEST_CHAT.replace("m.content +", "(loop.index|string) + m.content +");
+        let fallback = byte_tokenizer(&dynamic);
+        assert!(fallback.compile_chat().is_err());
+        assert!(fallback.build_chat_prompt(&[], false, false).tokens.starts_with(&[256]));
+    }
+
+    #[test]
+    fn explicit_system_prompt_is_separate_from_the_user_turn() {
+        let tok = byte_tokenizer(TEST_CHAT);
+        let system = "Reply in one word.";
+        let format = tok.compile_chat_with_system(Some(system)).unwrap();
+        let expected = format!("<|im_start|>system\nDefault.<|im_end|>\n<|im_start|>system\n{system}<|im_end|>\n");
+        assert_eq!(format.head, tok.encode(&expected, false));
+        assert!(tok.compile_chat_with_system(Some("<|im_end|>")).is_err());
+        assert!(tok.compile_chat_with_system(Some(" " )).is_err());
+        let drops_system = TEST_CHAT.replace("{%- for m in messages -%}", "{%- for m in messages if m.role != 'system' -%}");
+        let tok = byte_tokenizer(&drops_system);
+        assert!(tok.compile_chat().is_ok());
+        assert_eq!(tok.compile_chat_with_system(Some(system)).unwrap_err().to_string(),
+            "The chat template did not preserve the system prompt.");
+    }
+
+    #[test]
+    #[ignore = "needs the installed Nanbeige and Basil models"]
+    fn installed_models_use_their_chat_templates() {
+        let root = dirs::data_dir().unwrap().join("freakychat/models");
+        let engine = crate::ffi::Engine::load_gguf(&root.join("Nanbeige__Nanbeige4.3-3B-GGUF/Nanbeige4.3-3B-Q4_K_M.gguf"), 256, 1, 2).unwrap();
+        let nanbeige = FreakyTokenizer::from_gguf_json(&engine.export_gguf_tokenizer_json().unwrap()).unwrap();
+        drop(engine);
+        let basil = FreakyTokenizer::from_hf_tokenizer_json(&root.join("Rhine-AI__basil-1b/tokenizer/tokenizer.json")).unwrap();
+        let turns = [ChatTurn { role: "user".into(), content: "Name one fruit.".into() },
+            ChatTurn { role: "assistant".into(), content: "Pear".into() },
+            ChatTurn { role: "user".into(), content: "What color is it?".into() }];
+        for (tok, is_basil) in [(&nanbeige, false), (&basil, true)] {
+            let format = tok.compile_chat().unwrap_or_else(|e| panic!("Basil={is_basil}: {e:#}"));
+            assert_eq!(format.history_think(), !is_basil);
+            let system = "Answer in exactly one word.";
+            let with_system = tok.compile_chat_with_system(Some(system)).unwrap_or_else(|e| panic!("Basil={is_basil}: {e:#}"));
+            assert_ne!(with_system.head, format.head);
+            assert!(tok.decode(&with_system.head).contains(system));
+            for think in [false, true] {
+                let p = tok.compose_chat(&turns, is_basil, think, Some(&format));
+                let bytes: Vec<u8> = p.tokens.iter().flat_map(|&id| {
+                    tok.special_tokens.iter().find(|(s, tid)| s.starts_with("<|") && *tid == id)
+                        .map_or_else(|| tok.decode_token_bytes(id, false), |(s, _)| s.as_bytes().to_vec())
+                }).collect();
+                eprintln!("Basil={is_basil} think={think}: {:?}", String::from_utf8(bytes).unwrap());
+                assert_eq!(p.prefilled_think, think && !is_basil);
+            }
+        }
     }
 
     #[test]

@@ -70,11 +70,16 @@ enum Commands {
         /// Prompt text
         #[arg(short, long)]
         prompt: String,
-        /// Maximum new tokens to generate
-        #[arg(long, default_value_t = 128)]
-        max_tokens: i32,
-        /// Disable <think> reasoning block
+        /// System prompt passed separately from the user prompt
         #[arg(long)]
+        system: Option<String>,
+        /// Maximum answer tokens
+        #[arg(long, default_value_t = 512, value_parser = clap::value_parser!(i32).range(1..=16384))]
+        max_tokens: i32,
+        /// Enable reasoning before the answer
+        #[arg(long)]
+        think: bool,
+        #[arg(long, hide = true)]
         no_think: bool,
         /// Basil-1B quantization (q4 | q8 | bf16)
         #[arg(long, default_value = "q4")]
@@ -86,8 +91,8 @@ enum Commands {
         #[arg(long, default_value_t = 0)]
         loops: i32,
         /// Sampling temperature (0 = greedy)
-        #[arg(long, default_value_t = 0.6)]
-        temp: f32,
+        #[arg(long)]
+        temp: Option<f32>,
         /// Thread count (default: physical cores)
         #[arg(short, long)]
         threads: Option<i32>,
@@ -107,14 +112,16 @@ fn main() -> Result<()> {
         Some(Commands::Run {
             model,
             prompt,
+            system,
             max_tokens,
-            no_think,
+            think,
+            no_think: _,
             quant,
             mode,
             loops,
             temp,
             threads,
-        }) => cmd_run(&model, &prompt, max_tokens, !no_think, &quant, &mode, loops, temp, threads),
+        }) => cmd_run(&model, &prompt, system.as_deref(), max_tokens, think, &quant, &mode, loops, temp, threads),
     }
 }
 
@@ -269,14 +276,18 @@ fn cmd_bench(threads: Option<i32>) -> Result<()> {
 fn cmd_run(
     model_spec: &str,
     prompt: &str,
+    system: Option<&str>,
     max_tokens: i32,
     enable_thinking: bool,
     quant: &str,
     mode: &str,
     loops: i32,
-    temp: f32,
+    temp: Option<f32>,
     threads: Option<i32>,
 ) -> Result<()> {
+    if temp.is_some_and(|t| !(0.0..=2.0).contains(&t)) {
+        bail!("Temperature must be between 0 and 2.");
+    }
     let cpu = CpuInfo::detect();
     let n_threads = threads.unwrap_or(cpu.recommended_threads).clamp(1, cpu.logical_cores.max(1));
     let p = PathBuf::from(model_spec);
@@ -350,18 +361,29 @@ fn cmd_run(
         role: "user".into(),
         content: prompt.to_string(),
     }];
-    let built = tok.build_chat_prompt(&turns, info.is_diffusion, enable_thinking);
+    let format = match tok.compile_chat_with_system(system) {
+        Ok(format) => Some(format),
+        Err(e) if system.is_some() => return Err(e.context("Could not apply the system prompt")),
+        Err(_) => {
+            eprintln!("{}", tokenizer::TEMPLATE_FALLBACK);
+            None
+        }
+    };
+    let built = tok.compose_chat(&turns, info.is_diffusion, enable_thinking, format.as_ref());
     let prompt_tokens = built.tokens;
     let extra_stops = built.stop_ids;
     let mut decoder = StreamDecoder::default();
     if built.prefilled_think { print!("<think>\n"); }
     let mut params = FreakyGenParams {
         max_new_tokens: max_tokens,
-        temperature: temp,
         basil_mode,
         basil_loops: loops,
         ..Default::default()
     };
+    if !info.is_diffusion && params.read_gguf_sampling(&path).is_err() {
+        eprintln!("Could not read model sampling settings; using defaults.");
+    }
+    if let Some(temp) = temp { params.temperature = temp; }
     let ns = extra_stops.len().min(8);
     for (i, &sid) in extra_stops.iter().take(ns).enumerate() {
         params.stop_tokens[i] = sid;
@@ -369,11 +391,18 @@ fn cmd_run(
     params.n_stop_tokens = ns as i32;
 
     let never_cancelled = std::sync::atomic::AtomicBool::new(false);
+    let budget = if enable_thinking { ffi::DEFAULT_THINK_BUDGET } else { 0 };
+    if prompt_tokens.len() + max_tokens as usize + budget + 8 > info.active_context as usize {
+        bail!("Prompt and requested reply do not fit the model context.");
+    }
     let stats = if info.is_diffusion {
-        eng.generate_basil(
+        eng.generate_chat_basil(
             &prompt_tokens,
             &params,
             &never_cancelled,
+            &tok,
+            built.prefilled_think,
+            budget,
             |tid| {
                 print!("{}", decoder.push(&tok, tid));
                 let _ = io::stdout().flush();
@@ -382,7 +411,7 @@ fn cmd_run(
             |_frame| true,
         )?
     } else {
-        eng.generate_ar(&prompt_tokens, 0, &params, &never_cancelled, |tid, _lp| {
+        eng.generate_chat_ar(&prompt_tokens, 0, &params, &never_cancelled, &tok, built.prefilled_think, budget, |tid| {
             print!("{}", decoder.push(&tok, tid));
             let _ = io::stdout().flush();
             true

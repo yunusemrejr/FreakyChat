@@ -76,7 +76,7 @@ impl Default for FreakyGenParams {
             temperature: 0.6,
             top_p: 0.95,
             top_k: 20,
-            repeat_penalty: 1.05,
+            repeat_penalty: 1.0,
             seed: 0,
             basil_mode: 0, // FAST confidence-gated multi-token commit
             basil_loops: 0,
@@ -84,6 +84,80 @@ impl Default for FreakyGenParams {
             stop_tokens: [0; 8],
             n_stop_tokens: 0,
         }
+    }
+}
+
+impl FreakyGenParams {
+    /// Read scalar defaults without loading tensor data or retaining metadata arrays.
+    pub fn read_gguf_sampling(&mut self, path: &Path) -> Result<()> {
+        use std::io::{BufReader, Read, Seek};
+        fn bytes<const N: usize>(r: &mut impl Read) -> std::io::Result<[u8; N]> {
+            let mut out = [0; N];
+            r.read_exact(&mut out)?;
+            Ok(out)
+        }
+        fn u32_at(r: &mut impl Read) -> std::io::Result<u32> { Ok(u32::from_le_bytes(bytes(r)?)) }
+        fn u64_at(r: &mut impl Read) -> std::io::Result<u64> { Ok(u64::from_le_bytes(bytes(r)?)) }
+        fn width(kind: u32) -> Option<u64> {
+            match kind { 0 | 1 | 7 => Some(1), 2 | 3 => Some(2), 4..=6 => Some(4), 10..=12 => Some(8), _ => None }
+        }
+        fn skip(r: &mut (impl Read + Seek), n: u64, end: u64) -> Result<()> {
+            let pos = r.stream_position()?;
+            anyhow::ensure!(n <= end.saturating_sub(pos), "truncated GGUF metadata");
+            r.seek_relative(i64::try_from(n)?)?;
+            Ok(())
+        }
+        fn skip_value(r: &mut (impl Read + Seek), kind: u32, end: u64) -> Result<()> {
+            if let Some(n) = width(kind) { return skip(r, n, end); }
+            if kind == 8 { let n = u64_at(r)?; return skip(r, n, end); }
+            anyhow::ensure!(kind == 9, "unsupported GGUF metadata type");
+            let elem = u32_at(r)?;
+            let n = u64_at(r)?;
+            anyhow::ensure!(n <= 10_000_000, "oversized GGUF metadata array");
+            if let Some(size) = width(elem) { return skip(r, n * size, end); }
+            anyhow::ensure!(elem == 8, "unsupported GGUF metadata array type");
+            for _ in 0..n { let len = u64_at(r)?; skip(r, len, end)?; }
+            Ok(())
+        }
+        let file = std::fs::File::open(path)?;
+        let end = file.metadata()?.len();
+        let mut r = BufReader::new(file);
+        anyhow::ensure!(&bytes::<4>(&mut r)? == b"GGUF" && matches!(u32_at(&mut r)?, 2 | 3), "unsupported GGUF header");
+        let _tensors = u64_at(&mut r)?;
+        let count = u64_at(&mut r)?;
+        anyhow::ensure!(count <= 100_000, "too many GGUF metadata entries");
+        let mut found = 0;
+        let mut defaults = Self::default();
+        for _ in 0..count {
+            let len = u64_at(&mut r)?;
+            let mut key = [0u8; 64];
+            let key = if len <= key.len() as u64 { let key = &mut key[..len as usize]; r.read_exact(key)?; &*key }
+                else { skip(&mut r, len, end)?; &[] };
+            let kind = u32_at(&mut r)?;
+            match (key, kind) {
+                (b"general.sampling.temp" | b"general.sampling.top_p", 6 | 12) => {
+                    let v = if kind == 6 { f32::from_le_bytes(bytes(&mut r)?) } else { f64::from_le_bytes(bytes(&mut r)?) as f32 };
+                    if key.ends_with(b"temp") {
+                        if (0.0..=2.0).contains(&v) { defaults.temperature = v; }
+                        found |= 1;
+                    } else {
+                        if v > 0.0 && v <= 1.0 { defaults.top_p = v; }
+                        found |= 2;
+                    }
+                }
+                (b"general.sampling.top_k", 4 | 5) => {
+                    let v = u32_at(&mut r)?;
+                    if let Ok(v) = i32::try_from(v) { defaults.top_k = v; }
+                    found |= 4;
+                }
+                _ => skip_value(&mut r, kind, end)?,
+            }
+            if found == 7 { break; }
+        }
+        self.temperature = defaults.temperature;
+        self.top_p = defaults.top_p;
+        self.top_k = defaults.top_k;
+        Ok(())
     }
 }
 
@@ -138,6 +212,69 @@ impl FreakyGenStats {
             _ => StopReason::MaxTokens,
         }
     }
+}
+
+pub const DEFAULT_THINK_BUDGET: usize = 256;
+
+struct ReasoningLimit {
+    open: i32,
+    close: i32,
+    active: bool,
+    remaining: usize,
+    closing: bool,
+}
+
+impl ReasoningLimit {
+    /// Return whether the token is reasoning markup or content, not an answer token.
+    fn observe(&mut self, id: i32) -> bool {
+        if id == self.close && self.active {
+            self.active = false;
+            self.remaining = 0;
+            return true;
+        }
+        if id == self.open && !self.active && self.remaining > 0 {
+            self.active = true;
+            return true;
+        }
+        if self.active {
+            self.remaining -= 1;
+            self.closing = self.remaining == 0;
+        }
+        self.active
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn reasoning_limit_stops_at_budget_but_honors_a_natural_close() {
+    for end in [2, 3] {
+        let mut limit = ReasoningLimit { open: 1, close: 2, active: true, remaining: 2, closing: false };
+        assert!(limit.observe(3));
+        assert!(!limit.closing);
+        assert!(limit.observe(end));
+        assert_eq!(limit.closing, end != 2);
+        if end == 2 {
+            assert!(!limit.observe(3));
+        }
+    }
+}
+
+/// How much of the cache may be reused for tokens known to the caller: `reported` is the
+/// prompt plus every token the callback received, `cached` the engine's cache fill.
+fn reusable_prefix(cached: i32, reported: usize) -> i32 {
+    cached.min(i32::try_from(reported).unwrap_or(i32::MAX))
+}
+
+#[cfg(test)]
+#[test]
+fn reuse_never_extends_past_the_reported_tokens() {
+    // An accepted draft token sits at index 12 of a cache that holds 13 tokens, but only 12
+    // were reported: the 13th must go.
+    assert_eq!(reusable_prefix(13, 12), 12);
+    // The last reported token may not have been forwarded yet.
+    assert_eq!(reusable_prefix(11, 12), 11);
+    assert_eq!(reusable_prefix(12, 12), 12);
+    assert_eq!(reusable_prefix(0, 5), 0);
 }
 
 /// A callback's panic must not unwind into C++: it is caught in the trampoline, generation
@@ -602,6 +739,123 @@ impl Engine {
             bail!("{}", last_error());
         }
         Ok(stats)
+    }
+
+    /// Bound reasoning independently of the answer limit. A callback stop can leave
+    /// the last emitted token outside the KV; the continuation includes it either way.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_chat_ar(
+        &mut self, prompt: &[i32], prefix_keep: i32, params: &FreakyGenParams, cancel: &AtomicBool,
+        tok: &crate::tokenizer::FreakyTokenizer, prefilled: bool, budget: usize,
+        emit: impl FnMut(i32) -> bool,
+    ) -> Result<FreakyGenStats> {
+        self.generate_chat(prompt, prefix_keep, params, cancel, tok, prefilled, budget, emit, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_chat_basil(
+        &mut self, prompt: &[i32], params: &FreakyGenParams, cancel: &AtomicBool,
+        tok: &crate::tokenizer::FreakyTokenizer, prefilled: bool, budget: usize,
+        emit: impl FnMut(i32) -> bool, mut preview: impl FnMut(DiffusionFrame) -> bool,
+    ) -> Result<FreakyGenStats> {
+        self.generate_chat(prompt, 0, params, cancel, tok, prefilled, budget, emit, Some(&mut preview))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn generate_chat(
+        &mut self, prompt: &[i32], prefix_keep: i32, params: &FreakyGenParams, cancel: &AtomicBool,
+        tok: &crate::tokenizer::FreakyTokenizer, prefilled: bool, budget: usize,
+        mut emit: impl FnMut(i32) -> bool, mut preview: Option<&mut dyn FnMut(DiffusionFrame) -> bool>,
+    ) -> Result<FreakyGenStats> {
+        let is_basil = preview.is_some();
+        let mut generate = |eng: &mut Self, ids: &[i32], keep, params: &FreakyGenParams, emit: &mut dyn FnMut(i32) -> bool| {
+            if let Some(preview) = preview.as_deref_mut() {
+                eng.generate_basil(ids, params, cancel, emit, preview)
+            } else {
+                eng.generate_ar(ids, keep, params, cancel, |id, _| emit(id))
+            }
+        };
+        let (Some(open), Some(close)) = (tok.token_id("<think>"), tok.token_id("</think>")) else {
+            return generate(self, prompt, prefix_keep, params, &mut emit);
+        };
+        if budget == 0 {
+            return generate(self, prompt, prefix_keep, params, &mut emit);
+        }
+        let mut limit = ReasoningLimit { open, close, active: prefilled, remaining: budget, closing: false };
+        let mut first_ids = Vec::new();
+        let mut answer_count = 0;
+        let mut caller_stopped = false;
+        let mut first_params = params.clone();
+        first_params.max_new_tokens += budget as i32 + 2;
+        let mut stats = generate(self, prompt, prefix_keep, &first_params, &mut |id| {
+            first_ids.push(id);
+            caller_stopped = !emit(id);
+            if !limit.observe(id) {
+                answer_count += 1;
+            }
+            !caller_stopped && !limit.closing && answer_count < params.max_new_tokens
+        })?;
+        if caller_stopped || cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(stats);
+        }
+        if answer_count == params.max_new_tokens {
+            stats.stop_reason = 1; // FREAKY_STOP_MAX_TOKENS
+        }
+        if !limit.closing {
+            return Ok(stats);
+        }
+
+        let closing = if first_ids.last().is_some_and(|&id| tok.decode_token(id).ends_with('\n')) {
+            "</think>\n\n"
+        } else {
+            "\n</think>\n\n"
+        };
+        let closing = tok.encode_without_prefix(closing);
+        let mut continued = Vec::with_capacity(prompt.len() + first_ids.len() + closing.len());
+        continued.extend_from_slice(prompt);
+        continued.extend(first_ids);
+        continued.extend_from_slice(&closing);
+        // The cache may hold an accepted draft token the callback never saw: reuse only what
+        // was reported, so the continuation can place the closing delimiter right after it.
+        let keep = if is_basil {
+            // Diffusion restarts from a fresh, block-aligned prompt.
+            if !closing.iter().copied().all(&mut emit) { return Ok(stats); }
+            0
+        } else {
+            let cached = self.kv_used();
+            let keep = reusable_prefix(cached, continued.len() - closing.len());
+            if cached > keep {
+                self.kv_remove_range(keep, cached)?;
+            }
+            keep
+        };
+        let mut answer_params = params.clone();
+        answer_params.max_new_tokens -= answer_count;
+        let mut show_closing = !is_basil;
+        let mut answer = generate(self, &continued, keep, &answer_params, &mut |id| {
+            if show_closing {
+                show_closing = false;
+                if !closing.iter().copied().all(&mut emit) { return false; }
+            }
+            emit(id)
+        })?;
+        // Even an immediate EOS may have cached the closing delimiter; report it to
+        // the caller so its KV mirror includes exactly the prefilled continuation.
+        if show_closing && answer.kv_used_tokens as usize > continued.len() - closing.len() {
+            let written = (answer.kv_used_tokens as usize).min(continued.len()) - (continued.len() - closing.len());
+            for id in closing.iter().copied().take(written) { emit(id); }
+        }
+        answer.prompt_tokens = stats.prompt_tokens;
+        answer.generated_tokens += stats.generated_tokens;
+        answer.prefill_tokens += stats.prefill_tokens;
+        answer.prefill_ms += stats.prefill_ms;
+        answer.decode_ms += stats.decode_ms;
+        answer.forward_passes += stats.forward_passes;
+        answer.kv_compactions += stats.kv_compactions;
+        answer.tokens_per_sec = if answer.decode_ms > 0.0 {
+            answer.generated_tokens as f64 * 1000.0 / answer.decode_ms
+        } else { 0.0 };
+        Ok(answer)
     }
 
     pub fn generate_basil<FT, FD>(

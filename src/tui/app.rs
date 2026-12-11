@@ -96,7 +96,7 @@ pub struct AppState {
     pub basil_mode: i32,
     pub basil_loops: i32,
     pub basil_quant: i32,
-    pub temperature: f32,
+    pub temperature: Option<f32>,
     pub modal: ModalMode,
     pub modal_selected: usize,
     pub status_toast: Option<String>,
@@ -147,7 +147,7 @@ impl AppState {
             basil_mode: 0,  // FAST confidence-gated multi-token commit
             basil_loops: 0, // 0 = model default (4)
             basil_quant: 0, // 0 = FCQ-Q4_0
-            temperature: 0.6,
+            temperature: None,
             modal: ModalMode::None,
             modal_selected: 0,
             status_toast: None,
@@ -972,7 +972,21 @@ fn handle_slash_command(app: &mut AppState, cmd_line: &str, cmd_tx: &Sender<Work
                 "show" => app.show_thinking = true,
                 "hide" => app.show_thinking = false,
                 "" | "toggle" => app.governor.enable_thinking = !app.governor.enable_thinking,
-                _ => { app.push_system("Usage: /think [on|off|show|hide|toggle]"); return; }
+                "budget" => {
+                    if let Some(n) = parts.next().and_then(|n| n.parse::<usize>().ok())
+                        && (32..=4096).contains(&n) && parts.next().is_none()
+                    {
+                        app.governor.think_budget = n;
+                        app.status_toast = Some(format!("Reasoning budget set to {n} tokens"));
+                    } else {
+                        app.push_system("Usage: /think budget <32..4096>");
+                    }
+                    return;
+                }
+                _ => {
+                    app.push_system("Usage: /think [on|off|show|hide|toggle|budget <32..4096>]");
+                    return;
+                }
             }
             app.status_toast = Some(format!("Thinking generation: {} · Ctrl+T display: {}", if app.governor.enable_thinking { "ON" } else { "OFF" }, if app.show_thinking { "EXPANDED" } else { "COLLAPSED" }));
         }
@@ -1014,11 +1028,12 @@ fn handle_slash_command(app: &mut AppState, cmd_line: &str, cmd_tx: &Sender<Work
         }
         "/temp" => {
             if let Ok(t) = arg.parse::<f32>() && t.is_finite() && (0.0..=2.0).contains(&t) {
-                app.temperature = t;
+                app.temperature = Some(t);
                 let mode = if t <= 1e-4 { "greedy" } else { "sampled" };
                 app.status_toast = Some(format!("Temperature set to {t:.2} ({mode})"));
             } else {
-                app.push_system(format!("Current temperature: {:.2} · Usage: /temp <0.0..2.0> (0 = greedy)", app.temperature));
+                let current = app.temperature.map_or_else(|| "model default".into(), |t| format!("{t:.2}"));
+                app.push_system(format!("Current temperature: {current} · Usage: /temp <0.0..2.0> (0 = greedy)"));
             }
         }
         "/ctx" => {
@@ -1161,8 +1176,9 @@ fn generate_reply(app: &mut AppState, cmd_tx: &Sender<WorkerCmd>, cancel_flag: &
 
     // Evaluate dynamic context governor BEFORE running the turn!
     let proj_tokens = (est_chars / 3).max(32);
+    let think_budget = if app.governor.enable_thinking { app.governor.think_budget } else { 0 };
     if let ContextAction::ShrinkAndThrottle { new_ctx, new_threads, .. } =
-        app.governor.evaluate_before_turn(proj_tokens, app.max_new_tokens as usize)
+        app.governor.evaluate_before_turn(proj_tokens, app.max_new_tokens as usize + think_budget)
     {
         set_num_threads(new_threads);
         let _ = cmd_tx.send(WorkerCmd::ResizeKv { new_ctx, kv_quant: 1 });
@@ -1171,16 +1187,9 @@ fn generate_reply(app: &mut AppState, cmd_tx: &Sender<WorkerCmd>, cancel_flag: &
 
     let params = FreakyGenParams {
         max_new_tokens: app.max_new_tokens,
-        temperature: app.temperature,
-        top_p: 0.95,
-        top_k: 20,
-        repeat_penalty: 1.05,
-        seed: 0,
         basil_mode: app.basil_mode,
         basil_loops: app.basil_loops,
-        basil_conf_thresh: 0.0,
-        stop_tokens: [0; 8],
-        n_stop_tokens: 0,
+        ..Default::default()
     };
 
     cancel_flag.store(false, Ordering::SeqCst);
@@ -1188,6 +1197,8 @@ fn generate_reply(app: &mut AppState, cmd_tx: &Sender<WorkerCmd>, cancel_flag: &
         turns,
         epoch: app.conv_epoch,
         enable_thinking: app.governor.enable_thinking,
+        think_budget,
+        temperature_override: app.temperature,
         auto_ctx: app.governor.auto_adjust,
         params,
     };

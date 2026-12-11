@@ -119,6 +119,7 @@ public:
     std::vector<int> ws_open_pos;
     std::vector<int32_t> ws_drawn;
     std::vector<float> ws_scores;
+    std::vector<float> ws_ent;      // entropy of each position's distribution at the last pass
     std::vector<int32_t> ws_penalty_ids;
     std::vector<uint32_t> ws_pen_stamp;
     uint32_t pen_epoch = 0;

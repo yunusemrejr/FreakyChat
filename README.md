@@ -93,9 +93,11 @@ cargo build --release
 ./target/release/freakychat
 
 # Or run a single headless prompt
-./target/release/freakychat run basil-1b --prompt "Solve 3x^2 - 7x + 2 = 0." --no-think
-./target/release/freakychat run nanbeige-4.3-3b-q4 --prompt "Explain CPU cache locality." --no-think --threads 6
+./target/release/freakychat run basil-1b --prompt "Solve 3x^2 - 7x + 2 = 0."
+./target/release/freakychat run nanbeige-4.3-3b-q4 --prompt "Explain CPU cache locality." --think
 ```
+
+Both models answer directly by default and use their bundled chat templates when compatible. The CLI accepts a separate system message with `--system "Reply in one word."`. Use `--think` in the CLI or `/think on` in the TUI to enable reasoning. Reasoning has its own 256-token budget, separate from the answer limit. The TUI budget can be set with `/think budget <32..4096>`.
 
 ## Documentation
 
@@ -111,6 +113,7 @@ cargo build --release
 | `/inspect <owner/repo>` | Inspect repo architecture, RAM estimate & Ryzen compatibility |
 | `/ctx [<n> \| trim \| auto]` | Resize the context, drop the oldest half of the cached turns, or toggle automatic growth |
 | `/think [on \| off \| toggle \| show \| hide]` | Set or toggle reasoning generation; show or hide its display |
+| `/think budget <32..4096>` | Set the maximum number of reasoning tokens, separate from the answer limit |
 | `Ctrl+T` | Collapse / expand `<think>` reasoning blocks |
 | `/mode <fast \| balanced \| stepwise>` | Set Basil-1B diffusion block-commit mode |
 | `/loops <1..4>` | Tune Basil-1B core loop depth (`4` = default quality, `2` = turbo) |

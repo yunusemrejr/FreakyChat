@@ -9,7 +9,7 @@ use crate::hf::{
 };
 use crate::session::{CTX_STEP, KvStore, Notice, Prepared, Session, ThinkTokens, TurnError, TurnRequest};
 use crate::store;
-use crate::tokenizer::{ChatPieces, ChatTurn, FreakyTokenizer, StreamDecoder};
+use crate::tokenizer::{ChatFormat, ChatPieces, ChatTurn, FreakyTokenizer, StreamDecoder, TEMPLATE_FALLBACK};
 use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -29,7 +29,7 @@ const AUTO_CTX_CEILING: usize = 16384;
 const RAM_RESERVE_BYTES: u64 = 6 << 30;
 /// A KV snapshot larger than this is not written at exit.
 const SNAPSHOT_MAX_BYTES: u64 = 3 << 29;
-const SNAPSHOT_VERSION: u32 = 1;
+const SNAPSHOT_VERSION: u32 = 2;
 /// Names the KV file of the last chat and says which chat, revision and model it belongs to.
 const SNAPSHOT_MANIFEST: &str = "last.kv.json";
 
@@ -47,6 +47,8 @@ pub enum WorkerCmd {
         turns: Vec<ChatTurn>,
         epoch: u64,
         enable_thinking: bool,
+        think_budget: usize,
+        temperature_override: Option<f32>,
         auto_ctx: bool,
         params: FreakyGenParams,
     },
@@ -188,6 +190,8 @@ struct SnapshotMeta {
 struct Loaded {
     engine: Engine,
     tokenizer: FreakyTokenizer,
+    chat_format: Option<ChatFormat>,
+    sampling: FreakyGenParams,
     info: ModelInfo,
     name: String,
     path: PathBuf,
@@ -344,8 +348,8 @@ impl Worker {
             WorkerCmd::LoadLocal { model, n_ctx, kv_quant, basil_quant, n_threads } => {
                 self.load(model, n_ctx, kv_quant, basil_quant, n_threads)
             }
-            WorkerCmd::Generate { turns, epoch, enable_thinking, auto_ctx, params } => {
-                self.generate(turns, epoch, enable_thinking, auto_ctx, params)
+            WorkerCmd::Generate { turns, epoch, enable_thinking, think_budget, temperature_override, auto_ctx, params } => {
+                self.generate(turns, epoch, enable_thinking, think_budget, temperature_override, auto_ctx, params)
             }
         WorkerCmd::InspectRepo { repo_id, cpu } => {
             let _ = self.ev_tx.send(WorkerEvent::Status(format!("Inspecting {repo_id} on HuggingFace…")));
@@ -474,7 +478,18 @@ impl Worker {
                     info: info.clone(),
                     display_name: model.display_name.clone(),
                 });
-                self.loaded = Some(Loaded { engine, tokenizer, info, name: model.display_name, path: model.path });
+                let chat_format = match tokenizer.compile_chat() {
+                    Ok(format) => Some(format),
+                    Err(_) => {
+                        self.send(WorkerEvent::Info(TEMPLATE_FALLBACK.into()));
+                        None
+                    }
+                };
+                let mut sampling = FreakyGenParams::default();
+                if !info.is_diffusion && sampling.read_gguf_sampling(&model.path).is_err() {
+                    self.send(WorkerEvent::Info("Could not read model sampling settings; using defaults.".into()));
+                }
+                self.loaded = Some(Loaded { engine, tokenizer, chat_format, sampling, info, name: model.display_name, path: model.path });
             }
             Err(e) => {
                 self.send(WorkerEvent::ModelUnloaded);
@@ -503,7 +518,8 @@ impl Worker {
         }
     }
 
-    fn generate(&mut self, turns: Vec<ChatTurn>, epoch: u64, enable_thinking: bool, auto_ctx: bool, mut params: FreakyGenParams) {
+    #[allow(clippy::too_many_arguments)]
+    fn generate(&mut self, turns: Vec<ChatTurn>, epoch: u64, enable_thinking: bool, think_budget: usize, temperature_override: Option<f32>, auto_ctx: bool, mut params: FreakyGenParams) {
         let Some(l) = &mut self.loaded else {
             self.send(WorkerEvent::GenError("No model loaded. Run /models to load or pull one.".into()));
             return;
@@ -514,7 +530,14 @@ impl Worker {
         }
         let tok = &l.tokenizer;
         let is_diffusion = l.info.is_diffusion;
-        let pieces = tok.chat_pieces(is_diffusion, enable_thinking);
+        let think_budget = if enable_thinking { think_budget.min(4096) } else { 0 };
+        params.temperature = temperature_override.unwrap_or(l.sampling.temperature);
+        params.top_p = l.sampling.top_p;
+        params.top_k = l.sampling.top_k;
+        let pieces = l.chat_format.as_ref().map_or_else(
+            || tok.chat_pieces(is_diffusion, enable_thinking),
+            |format| format.pieces(tok, enable_thinking),
+        );
         let n_stops = pieces.stop_ids.len().min(params.stop_tokens.len());
         params.stop_tokens[..n_stops].copy_from_slice(&pieces.stop_ids[..n_stops]);
         params.n_stop_tokens = n_stops as i32;
@@ -522,7 +545,12 @@ impl Worker {
             params.max_new_tokens = FreakyGenParams::default().max_new_tokens;
         }
 
-        let encode_turn = |i: usize| (tok.encode_turn(&turns[i], is_diffusion), turns[i].role == "assistant");
+        let format = l.chat_format.as_ref();
+        let encode_turn = |i: usize| {
+            let turn = &turns[i];
+            let tokens = format.map_or_else(|| tok.encode_turn(turn, is_diffusion), |f| f.encode_turn(tok, turn, is_diffusion));
+            (tokens, turn.role == "assistant")
+        };
         let request = |grow_limit: usize| TurnRequest {
             epoch,
             turn_count: turns.len(),
@@ -530,7 +558,7 @@ impl Worker {
             head: &pieces.head,
             assistant_open: &pieces.assistant_open,
             assistant_close: &pieces.assistant_close,
-            max_new: params.max_new_tokens as usize,
+            max_new: params.max_new_tokens as usize + think_budget,
             grow_limit,
         };
 
@@ -577,10 +605,13 @@ impl Worker {
         let cancel = &*self.cancel;
         let tx = &self.ev_tx;
         let result = if is_diffusion {
-            l.engine.generate_basil(
+            l.engine.generate_chat_basil(
                 &prepared.prompt,
                 &params,
                 cancel,
+                tok,
+                pieces.prefilled_think,
+                think_budget,
                 |tid| {
                     gen_ids.push(tid);
                     let piece = decoder.push(tok, tid);
@@ -610,7 +641,7 @@ impl Worker {
                 },
             )
         } else {
-            l.engine.generate_ar(&prepared.prompt, prepared.prefix_keep as i32, &params, cancel, |tid, _lp| {
+            l.engine.generate_chat_ar(&prepared.prompt, prepared.prefix_keep as i32, &params, cancel, tok, pieces.prefilled_think, think_budget, |tid| {
                 gen_ids.push(tid);
                 let piece = decoder.push(tok, tid);
                 if !piece.is_empty() {
@@ -767,7 +798,18 @@ fn record_reply(session: &mut Session, l: &mut Loaded, prepared: &Prepared, piec
     };
     let kv_used = l.engine.kv_used().max(0) as usize;
     let mut kv = EngineKv { eng: &mut l.engine, quant: l.info.kv_quant };
-    session.record_reply(&mut kv, prepared, &pieces.assistant_open, kv_used, generated, think.as_ref())
+    let canonical = l.chat_format.as_ref().map(|format| {
+        let text = tok.decode(generated);
+        let answer = if let Some((_, answer)) = text.split_once("</think>") {
+            answer
+        } else if pieces.prefilled_think || text.contains("<think>") {
+            ""
+        } else {
+            &text
+        };
+        format.history_reply(tok, answer)
+    });
+    session.record_reply(&mut kv, prepared, &pieces.assistant_open, kv_used, generated, think.as_ref(), canonical)
 }
 
 fn remove_if_present(path: &Path) -> Result<()> {
@@ -867,7 +909,7 @@ mod live_tests {
             self.turns.push(ChatTurn { role: "user".into(), content: text.into() });
             let params = FreakyGenParams { max_new_tokens: max_new, temperature: 0.0, ..Default::default() };
             self.cmd
-                .send(WorkerCmd::Generate { turns: self.turns.clone(), epoch: 1, enable_thinking: thinking, auto_ctx: false, params })
+                .send(WorkerCmd::Generate { turns: self.turns.clone(), epoch: 1, enable_thinking: thinking, think_budget: crate::ffi::DEFAULT_THINK_BUDGET, temperature_override: Some(0.0), auto_ctx: false, params })
                 .unwrap();
             on_first_event(self);
             let mut notes = Vec::new();

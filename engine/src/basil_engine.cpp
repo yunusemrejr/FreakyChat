@@ -930,6 +930,7 @@ void BasilEngine::ensure_workspace(int seq, int n_threads, int min_rope_pos) {
     if (ws_open_pos.capacity() < static_cast<size_t>(block_size)) ws_open_pos.reserve(static_cast<size_t>(block_size));
     if (ws_drawn.size() < static_cast<size_t>(block_size))  ws_drawn.resize(static_cast<size_t>(block_size));
     if (ws_scores.size() < static_cast<size_t>(block_size)) ws_scores.resize(static_cast<size_t>(block_size));
+    if (ws_ent.size() < static_cast<size_t>(block_size))    ws_ent.resize(static_cast<size_t>(block_size));
     if (ws_penalty_ids.capacity() < 256) ws_penalty_ids.reserve(256);
     if (ws_pen_stamp.size() < static_cast<size_t>(vocab_size)) ws_pen_stamp.assign(static_cast<size_t>(vocab_size), 0);
 
@@ -1321,8 +1322,34 @@ void BasilEngine::run_backbone(
 }
 
 // ============================================================================
-// Block-Diffusion Generation with Confidence-Gated Speculative Multi-Commit
+// Block-diffusion generation. The decode loop follows the reference samplers of
+// Rhine-AI-Lab/basil (src/basil_infer/samplers.py): stepwise and gated_of. The
+// reference verifies all draft nodes in one batched GPU pass. A CPU pass costs
+// time in proportion to its rows, so the nodes run one after another and
+// evaluation stops at the first rejected draft; the nodes that run are exactly
+// the ones the reference would use.
 // ============================================================================
+
+namespace {
+
+// DECODE_PRESETS of the reference sampler.
+struct BasilDecodePreset {
+    int k_min;         // fewest drafts verified per iteration
+    int k_max;         // most drafts verified per iteration (0: stepwise)
+    float tau_of;      // entropy bound for accepting a draft
+    float max_gap;     // confidence gap bound for accepting a draft
+    float tau_draft;   // entropy bound that sizes the draft run
+    float gamma_free;  // entropy budget of unverified commits
+    float tau_free;    // per-token entropy bound of unverified commits
+    int max_free;      // most unverified commits per pass
+};
+
+constexpr int kMaxDrafts = 11;
+constexpr BasilDecodePreset kPresetStepwise      = {0, 0, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0};
+constexpr BasilDecodePreset kPresetGatedOf       = {3, kMaxDrafts, 0.80f, 0.25f, 1.20f, 0.15f, 0.15f, 6};
+constexpr BasilDecodePreset kPresetGatedOfNoFree = {3, kMaxDrafts, 0.80f, 0.25f, 1.20f, 0.0f, 0.0f, 6};
+
+} // namespace
 
 int32_t BasilEngine::generate(
     const int32_t* prompt_tokens,
@@ -1402,40 +1429,26 @@ int32_t BasilEngine::generate(
     auto t1 = std::chrono::steady_clock::now();
     st.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
-    // Calibrated pure confidence-gated parallel commit schedule (no forced low-confidence commits)
-    float conf_thresh = params.basil_conf_thresh;
-    int max_commit_per_step = 1;
-    float second_thresh = 2.0f;
-    if (params.basil_mode == FREAKY_BASIL_MODE_FAST) {
-        if (conf_thresh <= 0.0f) {
-            conf_thresh = 0.48f;
-            second_thresh = 0.34f;
-        } else {
-            second_thresh = conf_thresh;
-        }
-        max_commit_per_step = 8;
-    } else if (params.basil_mode == FREAKY_BASIL_MODE_BALANCED) {
-        if (conf_thresh <= 0.0f) conf_thresh = 0.72f;
-        max_commit_per_step = 4;
-    } else {
-        conf_thresh = 2.0f; // Stepwise: exact 1 token per step
-        max_commit_per_step = 1;
-    }
+    // Decode schedule: the reference samplers (stepwise, gated_of, gated_of_nofree).
+    const BasilDecodePreset& preset =
+        params.basil_mode == FREAKY_BASIL_MODE_FAST     ? kPresetGatedOf :
+        params.basil_mode == FREAKY_BASIL_MODE_BALANCED ? kPresetGatedOfNoFree :
+                                                          kPresetStepwise;
 
-    // Precompute noise schedule alpha_t for steps 0..block_size
+    // alpha_t of the log-linear schedule after `s` committed tokens: eps + (1 - eps) * s / block_size.
     std::vector<float> alphas(static_cast<size_t>(block_size) + 1);
     for (int s = 0; s <= block_size; ++s) {
-        float t = 1.0f - static_cast<float>(s) / static_cast<float>(block_size);
-        alphas[s] = noise_eps + (1.0f - noise_eps) * (1.0f - t);
+        alphas[s] = noise_eps + (1.0f - noise_eps) * (static_cast<float>(s) / static_cast<float>(block_size));
     }
 
-    // Preallocate per-block arrays ONCE outside the loop (zero per-step allocations)
     std::vector<int32_t> xt(static_cast<size_t>(block_size));
     std::vector<int32_t> preview_xt(static_cast<size_t>(block_size));
     std::vector<float> conf(static_cast<size_t>(block_size), 0.0f);
     std::vector<uint8_t> frozen(static_cast<size_t>(block_size), 0);
     std::vector<int32_t> committed_tokens;
     committed_tokens.reserve(static_cast<size_t>(budget) + static_cast<size_t>(block_size));
+    std::vector<int> ranked;
+    ranked.reserve(static_cast<size_t>(block_size));
 
     auto td0 = std::chrono::steady_clock::now();
     const int n_gen_blocks = (budget + block_size - 1) / block_size;
@@ -1446,292 +1459,286 @@ int32_t BasilEngine::generate(
 
     bool hit_stop = false;
     bool aborted = false;
+    int lo = 0;       // first position of the block being decoded
+    int n_valid = 0;  // positions of the block inside the token budget
+    int n_open = 0;   // valid positions not committed yet
+    int step = 0;     // tokens committed in this block: indexes the noise schedule
+    int emitted = 0;  // committed prefix already handed to the caller
 
-    for (int b = 0; b < n_gen_blocks && !hit_stop && !aborted; ++b) {
-        const int lo = p_len + b * block_size;
-        if (lo + block_size > x0_kv.max_ctx) break;
+    // One denoising pass over the block at noise step `at_step`. Draws a token for every
+    // position that is not committed and records its probability and the entropy of its
+    // distribution (ws_drawn, ws_scores, ws_ent). The pass's loophole latent goes to
+    // ws_latent_next; its input latent is ws_latent_cur when `with_latent`.
+    auto denoise = [&](int at_step, bool with_latent) {
+        const float sigma = -std::log(std::max(alphas[std::min(at_step, block_size - 1)], 1e-12f));
+        embed_tokens(xt.data(), block_size, ws_hidden.data());
+        run_backbone(ws_hidden.data(), block_size, lo, sigma, n_loops, false,
+                     with_latent ? ws_latent_cur.data() : nullptr, ws_latent_next.data(), rng);
+        st.forward_passes++;
 
-        // Initialize noisy block with uniform random token IDs
-        std::fill(conf.begin(), conf.end(), 0.0f);
-        std::fill(frozen.begin(), frozen.end(), static_cast<uint8_t>(0));
-        for (int i = 0; i < block_size; ++i) {
-            xt[i] = static_cast<int32_t>(xorshift64(rng) % static_cast<uint64_t>(vocab_size));
-            preview_xt[i] = xt[i];
+        ws_open_pos.clear();
+        for (int p = 0; p < n_valid; ++p) {
+            if (!frozen[p]) ws_open_pos.push_back(p);
+        }
+        const int m_open = static_cast<int>(ws_open_pos.size());
+
+        // Repeat-penalty token list: recent committed tokens plus the block's committed tokens.
+        ws_penalty_ids.clear();
+        if (use_rep_pen) {
+            if (++pen_epoch == 0) {
+                std::fill(ws_pen_stamp.begin(), ws_pen_stamp.end(), 0u);
+                pen_epoch = 1;
+            }
+            auto add_pen = [&](int32_t tid) {
+                if (tid < 0 || tid >= vocab_size || tid == pad_token_id || is_stop_id(tid)) return;
+                if (ws_pen_stamp[tid] != pen_epoch) {
+                    ws_pen_stamp[tid] = pen_epoch;
+                    ws_penalty_ids.push_back(tid);
+                }
+            };
+            const size_t pen_start = committed_tokens.size() > 128 ? (committed_tokens.size() - 128) : 0;
+            for (size_t i = pen_start; i < committed_tokens.size(); ++i) add_pen(committed_tokens[i]);
+            for (int p = 0; p < n_valid; ++p) {
+                if (frozen[p]) add_pen(xt[p]);
+            }
         }
 
-        bool has_latent = false;
-        int n_open = block_size;
-        int committed_total = 0;
+        const uint64_t step_seed = xorshift64(rng);
 
-        while (n_open > 0) {
-            const int sched_idx = std::min(committed_total, block_size);
-            const float sigma = -std::log(std::max(alphas[sched_idx], 1e-12f));
+        // One parallel region: gather and quantize the open rows, lm_head GEMM over them,
+        // then per-row argmax / softmax statistics / sampling.
+#if defined(_OPENMP)
+        #pragma omp parallel num_threads(n_threads)
+#endif
+        {
+#if defined(_OPENMP)
+            const int tid  = omp_get_thread_num();
+            const int nthr = omp_get_num_threads();
+#else
+            const int tid  = 0;
+            const int nthr = 1;
+#endif
+            int o0, o1, vr0, vr1;
+            split_range(m_open, tid, nthr, o0, o1);
+            split_rows_aligned(vocab_size, 8, tid, nthr, vr0, vr1);
 
-            // Embed current noisy block into preallocated ws_hidden
-            embed_tokens(xt.data(), block_size, ws_hidden.data());
-
-            run_backbone(ws_hidden.data(), block_size, lo, sigma, n_loops, false,
-                         has_latent ? ws_latent_cur.data() : nullptr, ws_latent_next.data(), rng);
-            std::swap(ws_latent_cur, ws_latent_next);
-            has_latent = true;
-            st.forward_passes++;
-
-            // Gather open (unfrozen) positions into preallocated ws_open_pos
-            ws_open_pos.clear();
-            for (int p = 0; p < block_size; ++p) {
-                if (!frozen[p]) ws_open_pos.push_back(p);
-            }
-            const int m_open = static_cast<int>(ws_open_pos.size());
-
-            // Build deduplicated repeat-penalty token list (recent committed + frozen in current block)
-            ws_penalty_ids.clear();
-            if (use_rep_pen) {
-                if (++pen_epoch == 0) {
-                    std::fill(ws_pen_stamp.begin(), ws_pen_stamp.end(), 0u);
-                    pen_epoch = 1;
-                }
-                auto add_pen = [&](int32_t tid) {
-                    if (tid < 0 || tid >= vocab_size || tid == pad_token_id || is_stop_id(tid)) return;
-                    if (ws_pen_stamp[tid] != pen_epoch) {
-                        ws_pen_stamp[tid] = pen_epoch;
-                        ws_penalty_ids.push_back(tid);
-                    }
-                };
-                const size_t pen_start = committed_tokens.size() > 128 ? (committed_tokens.size() - 128) : 0;
-                for (size_t i = pen_start; i < committed_tokens.size(); ++i) add_pen(committed_tokens[i]);
-                for (int p = 0; p < block_size; ++p) {
-                    if (frozen[p]) add_pen(xt[p]);
+            for (int oi = o0; oi < o1; ++oi) {
+                const int p = ws_open_pos[oi];
+                float* dst = ws_open_hidden.data() + static_cast<size_t>(oi) * dim;
+                std::memcpy(dst, ws_hidden.data() + static_cast<size_t>(p) * dim,
+                            static_cast<size_t>(dim) * sizeof(float));
+                if (lm_need_q8) {
+                    quantize_act_q8(dst, ws_act_q8.data() + static_cast<size_t>(oi) * nb_dim, dim);
                 }
             }
-
-            const uint64_t step_seed = xorshift64(rng);
-
-            // Single parallel region: gather + quantize open_hidden -> repacked lm_head GEMM -> repeat_penalty + AVX2 argmax / thresholded softmax / sampling!
 #if defined(_OPENMP)
-            #pragma omp parallel num_threads(n_threads)
+            #pragma omp barrier
 #endif
-            {
-#if defined(_OPENMP)
-                const int tid  = omp_get_thread_num();
-                const int nthr = omp_get_num_threads();
-#else
-                const int tid  = 0;
-                const int nthr = 1;
-#endif
-                int o0, o1, vr0, vr1;
-                split_range(m_open, tid, nthr, o0, o1);
-                split_rows_aligned(vocab_size, 8, tid, nthr, vr0, vr1);
 
-                for (int oi = o0; oi < o1; ++oi) {
-                    const int p = ws_open_pos[oi];
-                    float* dst = ws_open_hidden.data() + static_cast<size_t>(oi) * dim;
-                    std::memcpy(dst, ws_hidden.data() + static_cast<size_t>(p) * dim,
-                                static_cast<size_t>(dim) * sizeof(float));
-                    if (lm_need_q8) {
-                        quantize_act_q8(dst, ws_act_q8.data() + static_cast<size_t>(oi) * nb_dim, dim);
+            if (vr0 < vocab_size) {
+                if (lm_use_repacked) {
+                    matmul_repacked_range(output_weight.repacked, ws_act_q8.data(), nullptr,
+                                          ws_open_logits.data(), m_open, vr0, vr1);
+                } else {
+                    matmul_batch_rows_range(output_weight.data, output_weight.type, ws_open_hidden.data(),
+                                            lm_need_q8 ? ws_act_q8.data() : nullptr, nullptr,
+                                            nullptr, ws_open_logits.data(), m_open, vocab_size, dim,
+                                            vr0, std::min(vr1, vocab_size));
+                }
+            }
+#if defined(_OPENMP)
+            #pragma omp barrier
+#endif
+
+            auto& cands = ws_sample_cands[static_cast<size_t>(tid)];
+            for (int oi = o0; oi < o1; ++oi) {
+                const int p = ws_open_pos[oi];
+                float* lv = ws_open_logits.data() + static_cast<size_t>(oi) * static_cast<size_t>(vocab_size);
+
+                if (use_rep_pen) {
+                    const float rp = params.repeat_penalty;
+                    for (int32_t pid : ws_penalty_ids) {
+                        if (lv[pid] > 0.0f) lv[pid] /= rp;
+                        else lv[pid] *= rp;
                     }
                 }
-#if defined(_OPENMP)
-                #pragma omp barrier
-#endif
 
-                if (vr0 < vocab_size) {
-                    if (lm_use_repacked) {
-                        matmul_repacked_range(output_weight.repacked, ws_act_q8.data(), nullptr,
-                                              ws_open_logits.data(), m_open, vr0, vr1);
-                    } else {
-                        matmul_batch_rows_range(output_weight.data, output_weight.type, ws_open_hidden.data(),
-                                                lm_need_q8 ? ws_act_q8.data() : nullptr, nullptr,
-                                                nullptr, ws_open_logits.data(), m_open, vocab_size, dim,
-                                                vr0, std::min(vr1, vocab_size));
+                // Argmax (lowest index among ties, as torch.argmax)
+                float mx = lv[0];
+                int32_t best = 0;
+#if defined(__AVX2__)
+                {
+                    __m256 vmx = _mm256_loadu_ps(lv);
+                    int32_t v = 8;
+                    for (; v + 8 <= vocab_size; v += 8) {
+                        vmx = _mm256_max_ps(vmx, _mm256_loadu_ps(lv + v));
+                    }
+                    mx = basil_hmax256_ps(vmx);
+                    for (; v < vocab_size; ++v) {
+                        if (lv[v] > mx) mx = lv[v];
+                    }
+                    const __m256 vtarget = _mm256_set1_ps(mx);
+                    int32_t vi = 0;
+                    bool found = false;
+                    for (; vi + 8 <= vocab_size; vi += 8) {
+                        int mask = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(lv + vi), vtarget, _CMP_EQ_OQ));
+                        if (mask != 0) {
+                            best = vi + __builtin_ctz(mask);
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        for (; vi < vocab_size; ++vi) {
+                            if (lv[vi] == mx) { best = vi; break; }
+                        }
                     }
                 }
-#if defined(_OPENMP)
-                #pragma omp barrier
-#endif
-
-                auto& cands = ws_sample_cands[static_cast<size_t>(tid)];
-                for (int oi = o0; oi < o1; ++oi) {
-                    const int p = ws_open_pos[oi];
-                    float* lv = ws_open_logits.data() + static_cast<size_t>(oi) * static_cast<size_t>(vocab_size);
-
-                    // Apply repeat_penalty to previously committed + currently frozen tokens
-                    if (use_rep_pen) {
-                        const float rp = params.repeat_penalty;
-                        for (int32_t pid : ws_penalty_ids) {
-                            if (lv[pid] > 0.0f) lv[pid] /= rp;
-                            else lv[pid] *= rp;
-                        }
-                    }
-
-                    // Fast AVX2 argmax
-                    float mx = lv[0];
-                    int32_t best = 0;
-#if defined(__AVX2__)
-                    {
-                        __m256 vmx = _mm256_loadu_ps(lv);
-                        int32_t v = 8;
-                        for (; v + 8 <= vocab_size; v += 8) {
-                            vmx = _mm256_max_ps(vmx, _mm256_loadu_ps(lv + v));
-                        }
-                        mx = basil_hmax256_ps(vmx);
-                        for (; v < vocab_size; ++v) {
-                            if (lv[v] > mx) mx = lv[v];
-                        }
-                        const __m256 vtarget = _mm256_set1_ps(mx);
-                        int32_t vi = 0;
-                        bool found = false;
-                        for (; vi + 8 <= vocab_size; vi += 8) {
-                            int mask = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(lv + vi), vtarget, _CMP_EQ_OQ));
-                            if (mask != 0) {
-                                best = vi + __builtin_ctz(mask);
-                                found = true;
-                                break;
-                            }
-                        }
-                        if (!found) {
-                            for (; vi < vocab_size; ++vi) {
-                                if (lv[vi] == mx) { best = vi; break; }
-                            }
-                        }
-                    }
 #else
-                    for (int32_t v = 1; v < vocab_size; ++v) {
-                        if (lv[v] > mx) { mx = lv[v]; best = v; }
-                    }
+                for (int32_t v = 1; v < vocab_size; ++v) {
+                    if (lv[v] > mx) { mx = lv[v]; best = v; }
+                }
 #endif
 
-                    // Fast thresholded softmax denominator: skips ~65,000 near-zero logits cleanly!
-                    const float cutoff = mx - 18.0f;
-                    float sum_e = 0.0f;
-                    int32_t v = 0;
+                // Softmax statistics over the logits within 18 nats of the maximum (the rest
+                // adds less than 1e-4 of the mass): sum e^(x-mx) and sum (x-mx) e^(x-mx).
+                const float cutoff = mx - 18.0f;
+                float sum_e = 0.0f;
+                float sum_de = 0.0f;
+                int32_t v = 0;
+#if defined(__AVX2__)
+                {
+                    const __m256 vcut = _mm256_set1_ps(cutoff);
+                    for (; v + 8 <= vocab_size; v += 8) {
+                        int mask = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(lv + v), vcut, _CMP_GT_OQ));
+                        while (mask) {
+                            const int lane = __builtin_ctz(mask);
+                            const float d = lv[v + lane] - mx;
+                            const float e = std::exp(d);
+                            sum_e += e;
+                            sum_de += d * e;
+                            mask &= mask - 1;
+                        }
+                    }
+                }
+#endif
+                for (; v < vocab_size; ++v) {
+                    if (lv[v] > cutoff) {
+                        const float d = lv[v] - mx;
+                        const float e = std::exp(d);
+                        sum_e += e;
+                        sum_de += d * e;
+                    }
+                }
+                if (sum_e <= 0.0f) sum_e = 1.0f;
+
+                int32_t chosen = best;
+                float prob = 1.0f / sum_e;
+                const float entropy = std::max(0.0f, std::log(sum_e) - sum_de / sum_e);
+
+                if (use_sampling) {
+                    cands.clear();
+                    const float sc_cut = mx - 18.0f * params.temperature;
+                    int32_t sv = 0;
 #if defined(__AVX2__)
                     {
-                        const __m256 vcut = _mm256_set1_ps(cutoff);
-                        for (; v + 8 <= vocab_size; v += 8) {
-                            int mask = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(lv + v), vcut, _CMP_GT_OQ));
+                        const __m256 vscut = _mm256_set1_ps(sc_cut);
+                        for (; sv + 8 <= vocab_size; sv += 8) {
+                            int mask = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(lv + sv), vscut, _CMP_GE_OQ));
                             while (mask) {
                                 int lane = __builtin_ctz(mask);
-                                sum_e += std::exp(lv[v + lane] - mx);
+                                cands.emplace_back(lv[sv + lane], sv + lane);
                                 mask &= mask - 1;
                             }
                         }
                     }
 #endif
-                    for (; v < vocab_size; ++v) {
-                        if (lv[v] > cutoff) sum_e += std::exp(lv[v] - mx);
+                    for (; sv < vocab_size; ++sv) {
+                        if (lv[sv] >= sc_cut) cands.emplace_back(lv[sv], sv);
+                    }
+                    if (cands.empty()) {
+                        cands.emplace_back(mx, best);
                     }
 
-                    int32_t chosen = best;
-                    float prob = 1.0f / (sum_e > 0.0f ? sum_e : 1.0f);
-
-                    if (use_sampling) {
-                        cands.clear();
-                        const float sc_cut = mx - 18.0f * params.temperature;
-                        int32_t sv = 0;
-#if defined(__AVX2__)
-                        {
-                            const __m256 vscut = _mm256_set1_ps(sc_cut);
-                            for (; sv + 8 <= vocab_size; sv += 8) {
-                                int mask = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(lv + sv), vscut, _CMP_GE_OQ));
-                                while (mask) {
-                                    int lane = __builtin_ctz(mask);
-                                    cands.emplace_back(lv[sv + lane], sv + lane);
-                                    mask &= mask - 1;
-                                }
-                            }
-                        }
-#endif
-                        for (; sv < vocab_size; ++sv) {
-                            if (lv[sv] >= sc_cut) cands.emplace_back(lv[sv], sv);
-                        }
-                        if (cands.empty()) {
-                            cands.emplace_back(mx, best);
-                        }
-
-                        if (params.top_k > 0 && static_cast<int>(cands.size()) > params.top_k) {
-                            std::partial_sort(cands.begin(), cands.begin() + params.top_k, cands.end(),
-                                              [](const auto& a, const auto& c) { return a.first > c.first; });
-                            cands.resize(static_cast<size_t>(params.top_k));
-                        } else {
-                            std::sort(cands.begin(), cands.end(),
-                                      [](const auto& a, const auto& c) { return a.first > c.first; });
-                        }
-
-                        const float cmx = cands[0].first;
-                        float tsum = 0.0f;
-                        for (auto& c : cands) {
-                            c.first = std::exp((c.first - cmx) * inv_t);
-                            tsum += c.first;
-                        }
-                        const float inv_tsum = 1.0f / (tsum > 0.0f ? tsum : 1.0f);
-                        for (auto& c : cands) c.first *= inv_tsum;
-
-                        float cum = 0.0f;
-                        size_t cut = cands.size();
-                        for (size_t ci = 0; ci < cands.size(); ++ci) {
-                            cum += cands[ci].first;
-                            if (cum >= top_p) { cut = ci + 1; break; }
-                        }
-                        cands.resize(std::max<size_t>(1, cut));
-
-                        uint64_t pos_rng = step_seed ^ (static_cast<uint64_t>(p + 1) * 0x9E3779B97F4A7C15ULL);
-                        float u = rng_uniform(pos_rng) * cum;
-                        float acc = 0.0f;
-                        chosen = cands.back().second;
-                        for (const auto& c : cands) {
-                            acc += c.first;
-                            if (u <= acc) { chosen = c.second; break; }
-                        }
-                        const float diff = lv[chosen] - mx;
-                        prob = (diff > -18.0f && sum_e > 0.0f) ? (std::exp(diff) / sum_e) : 0.0f;
+                    if (params.top_k > 0 && static_cast<int>(cands.size()) > params.top_k) {
+                        std::partial_sort(cands.begin(), cands.begin() + params.top_k, cands.end(),
+                                          [](const auto& a, const auto& c) { return a.first > c.first; });
+                        cands.resize(static_cast<size_t>(params.top_k));
+                    } else {
+                        std::sort(cands.begin(), cands.end(),
+                                  [](const auto& a, const auto& c) { return a.first > c.first; });
                     }
 
-                    ws_drawn[p] = chosen;
-                    ws_scores[p] = prob;
-                    conf[p] = prob;
-                }
-            }
+                    const float cmx = cands[0].first;
+                    float tsum = 0.0f;
+                    for (auto& c : cands) {
+                        c.first = std::exp((c.first - cmx) * inv_t);
+                        tsum += c.first;
+                    }
+                    const float inv_tsum = 1.0f / (tsum > 0.0f ? tsum : 1.0f);
+                    for (auto& c : cands) c.first *= inv_tsum;
 
-            // Rank open positions by genuine confidence descending
-            std::sort(ws_open_pos.begin(), ws_open_pos.end(),
-                      [&](int a, int c) { return ws_scores[a] > ws_scores[c]; });
+                    float cum = 0.0f;
+                    size_t cut = cands.size();
+                    for (size_t ci = 0; ci < cands.size(); ++ci) {
+                        cum += cands[ci].first;
+                        if (cum >= top_p) { cut = ci + 1; break; }
+                    }
+                    cands.resize(std::max<size_t>(1, cut));
 
-            // Pure confidence-gated multi-token parallel commit (always commit #1; never force low-confidence tokens)
-            int committed_this_step = 0;
-            for (int p : ws_open_pos) {
-                preview_xt[p] = ws_drawn[p];
-                const bool take =
-                    (committed_this_step == 0) ||
-                    (committed_this_step == 1 && committed_this_step < max_commit_per_step && ws_scores[p] >= second_thresh) ||
-                    (committed_this_step < max_commit_per_step && ws_scores[p] >= conf_thresh);
-                if (take) {
-                    xt[p] = ws_drawn[p];
-                    frozen[p] = 1;
-                    conf[p] = ws_scores[p];
-                    committed_this_step++;
-                    n_open--;
+                    uint64_t pos_rng = step_seed ^ (static_cast<uint64_t>(p + 1) * 0x9E3779B97F4A7C15ULL);
+                    float u = rng_uniform(pos_rng) * cum;
+                    float acc = 0.0f;
+                    chosen = cands.back().second;
+                    for (const auto& c : cands) {
+                        acc += c.first;
+                        if (u <= acc) { chosen = c.second; break; }
+                    }
+                    const float diff = lv[chosen] - mx;
+                    prob = (diff > -18.0f) ? (std::exp(diff) / sum_e) : 0.0f;
                 }
-            }
-            committed_total += committed_this_step;
 
-            // Fire live diffusion visualizer callback!
-            if (diff_cb) {
-                int stop_req = diff_cb(preview_xt.data(), conf.data(), frozen.data(), block_size, b,
-                                       committed_total, st.generated_tokens, user_data);
-                if (stop_req != 0) {
-                    aborted = true;
-                    st.stop_reason = FREAKY_STOP_ABORTED;
-                    break;
-                }
+                ws_drawn[p] = chosen;
+                ws_scores[p] = prob;
+                ws_ent[p] = entropy;
             }
         }
 
-        if (aborted) break;
+        for (int p : ws_open_pos) {
+            preview_xt[p] = ws_drawn[p];
+            conf[p] = ws_scores[p];
+        }
+    };
 
-        // Emit committed tokens in order, stopping on <|im_end|> or user stop tokens
-        for (int p = 0; p < block_size; ++p) {
-            int32_t tid = xt[p];
+    auto commit = [&](int p, int32_t tok, float score) {
+        xt[p] = tok;
+        preview_xt[p] = tok;
+        conf[p] = score;
+        frozen[p] = 1;
+        ++step;
+        --n_open;
+    };
+
+    // After commits: pad out everything behind the first committed stop token (the model
+    // is trained to emit padding there, and nothing behind the stop is ever shown), then
+    // hand the committed prefix to the caller; reaching a stop token ends the block.
+    auto settle = [&]() {
+        int stop_at = -1;
+        for (int p = 0; p < n_valid; ++p) {
+            if (frozen[p] && is_stop_id(xt[p])) { stop_at = p; break; }
+        }
+        if (stop_at >= 0) {
+            for (int q = stop_at + 1; q < n_valid; ++q) {
+                if (!frozen[q]) {
+                    commit(q, pad_token_id, 1.0f);
+                } else if (xt[q] != pad_token_id) {
+                    xt[q] = pad_token_id;
+                    preview_xt[q] = pad_token_id;
+                }
+            }
+        }
+        while (emitted < n_valid && frozen[emitted] && !hit_stop && !aborted) {
+            const int32_t tid = xt[emitted++];
             if (is_stop_id(tid)) {
                 hit_stop = true;
                 break;
@@ -1739,13 +1746,10 @@ int32_t BasilEngine::generate(
             if (tid == pad_token_id) continue;
             committed_tokens.push_back(tid);
             st.generated_tokens++;
-            if (commit_cb) {
-                int stop_req = commit_cb(tid, 0, user_data);
-                if (stop_req != 0) {
-                    aborted = true;
-                    st.stop_reason = FREAKY_STOP_ABORTED;
-                    break;
-                }
+            if (commit_cb && commit_cb(tid, 0, user_data) != 0) {
+                aborted = true;
+                st.stop_reason = FREAKY_STOP_ABORTED;
+                break;
             }
             if (st.generated_tokens >= budget) {
                 st.stop_reason = budget < max_new ? FREAKY_STOP_CONTEXT_FULL : FREAKY_STOP_MAX_TOKENS;
@@ -1753,9 +1757,152 @@ int32_t BasilEngine::generate(
                 break;
             }
         }
+    };
 
-        // Extend clean X0KVCache with this finished block if more blocks remain
-        if (!hit_stop && !aborted && (b + 1) < n_gen_blocks) {
+    // Live diffusion visualizer callback.
+    auto notify = [&]() {
+        if (!diff_cb || aborted) return;
+        if (diff_cb(preview_xt.data(), conf.data(), frozen.data(), block_size, (lo - p_len) / block_size,
+                    step, st.generated_tokens, user_data) != 0) {
+            aborted = true;
+            st.stop_reason = FREAKY_STOP_ABORTED;
+        }
+    };
+
+    for (int b = 0; b < n_gen_blocks && !hit_stop && !aborted; ++b) {
+        lo = p_len + b * block_size;
+        if (lo + block_size > x0_kv.max_ctx) break;
+
+        // Valid positions start as uniform random tokens; the tail past the budget is padding.
+        n_valid = std::min(block_size, budget - b * block_size);
+        n_open = n_valid;
+        step = 0;
+        emitted = 0;
+        for (int i = 0; i < block_size; ++i) {
+            if (i < n_valid) {
+                xt[i] = static_cast<int32_t>(xorshift64(rng) % static_cast<uint64_t>(vocab_size));
+                frozen[i] = 0;
+            } else {
+                xt[i] = pad_token_id;
+                frozen[i] = 1;
+            }
+            preview_xt[i] = xt[i];
+            conf[i] = 0.0f;
+        }
+
+        denoise(0, false);
+        std::swap(ws_latent_cur, ws_latent_next);
+        notify();
+
+        while (n_open > 0 && !hit_stop && !aborted) {
+            // Rank the open positions by confidence (ties keep position order).
+            ranked.clear();
+            for (int p = 0; p < n_valid; ++p) {
+                if (!frozen[p]) ranked.push_back(p);
+            }
+            std::stable_sort(ranked.begin(), ranked.end(),
+                             [&](int a, int c) { return ws_scores[a] > ws_scores[c]; });
+            const int k_scan = std::min(n_open, preset.max_free + preset.k_max + 2);
+
+            // Unverified commits: the most confident token, plus the next ones while their
+            // entropies stay within the free budget.
+            int n_free = 1;
+            if (preset.tau_free > 0.0f && preset.gamma_free > 0.0f && k_scan > 1 &&
+                ws_ent[ranked[0]] <= preset.tau_free) {
+                float h_sum = ws_ent[ranked[0]];
+                float h_max = h_sum;
+                for (int i = 1; i < std::min(k_scan, preset.max_free); ++i) {
+                    const float hv = ws_ent[ranked[i]];
+                    if (hv > preset.tau_free) break;
+                    const float nh_sum = h_sum + hv;
+                    const float nh_max = std::max(h_max, hv);
+                    if (nh_sum - nh_max > preset.gamma_free) break;
+                    ++n_free;
+                    h_sum = nh_sum;
+                    h_max = nh_max;
+                }
+            }
+
+            // Draft the next most confident tokens from this state, before the passes below
+            // overwrite it. The length follows the entropy of the candidates.
+            int draft_pos[kMaxDrafts];
+            int32_t draft_tok[kMaxDrafts];
+            int m = 0;
+            if (preset.k_max > 0 && n_open > n_free) {
+                if (preset.tau_draft > 0.0f && preset.k_min < preset.k_max) {
+                    int m_dyn = 0;
+                    for (int i = n_free; i < std::min(k_scan, n_free + preset.k_max); ++i) {
+                        if (ws_ent[ranked[i]] > preset.tau_draft) break;
+                        ++m_dyn;
+                    }
+                    m = std::max(preset.k_min, std::min(preset.k_max, m_dyn + 1));
+                } else {
+                    m = preset.k_max;
+                }
+                m = std::min({m, kMaxDrafts, n_open - n_free});
+                for (int j = 0; j < m; ++j) {
+                    draft_pos[j] = ranked[n_free + j];
+                    draft_tok[j] = ws_drawn[draft_pos[j]];
+                }
+            }
+
+            for (int i = 0; i < n_free; ++i) {
+                const int p = ranked[i];
+                commit(p, ws_drawn[p], ws_scores[p]);
+            }
+            settle();
+            notify();
+            // A stop token among the free commits pads out later positions, drafts included.
+            for (int j = 0; j < m; ++j) {
+                if (frozen[draft_pos[j]]) { m = j; break; }
+            }
+
+            // Verify the drafts one pass at a time. The pass for draft j sees the first j
+            // drafts committed at the next noise step; it accepts the draft when it would
+            // pick the same token there, or (gated) when it holds that token with low
+            // entropy and little less confidence than its own best pick. The reference
+            // runs these passes as one batch; here evaluation stops at the first
+            // rejection, so the last pass run is the next state.
+            bool adopt = false;
+            for (int j = 0; j <= m && n_open > 0 && !hit_stop && !aborted; ++j) {
+                denoise(step, true);
+                if (j == m) {
+                    adopt = true;
+                    notify();
+                    break;
+                }
+
+                int pred = -1;
+                float pred_score = -1.0f;
+                for (int p = 0; p < n_valid; ++p) {
+                    if (!frozen[p] && ws_scores[p] > pred_score) {
+                        pred_score = ws_scores[p];
+                        pred = p;
+                    }
+                }
+                const int dp = draft_pos[j];
+                const int32_t dt = draft_tok[j];
+                const bool exact_ok = (pred == dp) && (ws_drawn[dp] == dt);
+                const bool gated_ok = (ws_drawn[dp] == dt) && (ws_ent[dp] <= preset.tau_of) &&
+                                      ((pred_score - ws_scores[dp]) <= preset.max_gap);
+                if (!exact_ok && !gated_ok) {
+                    adopt = true;
+                    notify();
+                    break;
+                }
+                commit(dp, dt, ws_scores[dp]);
+                settle();
+                notify();
+                // A stop token committed this round pads out later positions, drafts included.
+                if (j + 1 < m && frozen[draft_pos[j + 1]]) m = j + 1;
+            }
+            if (adopt) std::swap(ws_latent_cur, ws_latent_next);
+        }
+
+        if (aborted || hit_stop) break;
+
+        // Extend the clean X0 cache with the finished block when more blocks follow.
+        if ((b + 1) < n_gen_blocks) {
             embed_tokens(xt.data(), block_size, ws_hidden.data());
             run_backbone(ws_hidden.data(), block_size, lo, 0.0f, n_loops, true, nullptr, nullptr, rng);
             st.forward_passes++;
