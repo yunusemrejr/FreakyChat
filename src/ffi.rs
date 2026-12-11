@@ -409,7 +409,7 @@ impl Drop for Engine {
 
 impl Engine {
     pub fn load_gguf(path: &Path, n_ctx: i32, kv_quant: i32, n_threads: i32) -> Result<Self> {
-        let cpath = CString::new(path.to_string_lossy().as_bytes())?;
+        let cpath = path_cstring(path)?;
         let mut err_buf = vec![0 as c_char; 512];
         let ptr = unsafe {
             freaky_load_gguf(
@@ -432,18 +432,22 @@ impl Engine {
         n_ctx: i32,
         basil_quant: i32,
         n_threads: i32,
-        mut on_progress: F,
+        on_progress: F,
     ) -> Result<Self>
     where
         F: FnMut(f32, &str),
     {
         extern "C" fn tramp<F: FnMut(f32, &str)>(p: f32, stage: *const c_char, ud: *mut c_void) {
-            let f = unsafe { &mut *(ud as *mut F) };
+            let state = unsafe { &mut *(ud as *mut Guarded<F>) };
             let s = if stage.is_null() { "" } else { unsafe { CStr::from_ptr(stage) }.to_str().unwrap_or("") };
-            f(p, s);
+            state.run(|f| {
+                f(p, s);
+                true
+            });
         }
+        let mut state = Guarded::new(on_progress);
 
-        let cdir = CString::new(dir.to_string_lossy().as_bytes())?;
+        let cdir = path_cstring(dir)?;
         let mut err_buf = vec![0 as c_char; 512];
         let ptr = unsafe {
             freaky_load_basil(
@@ -452,15 +456,18 @@ impl Engine {
                 basil_quant,
                 n_threads,
                 Some(tramp::<F>),
-                (&mut on_progress as *mut F).cast(),
+                (&mut state as *mut Guarded<F>).cast(),
                 err_buf.as_mut_ptr(),
                 err_buf.len(),
             )
         };
-        if ptr.is_null() {
+        // Own the engine before a caught panic continues, so it is freed.
+        let loaded = (!ptr.is_null()).then(|| Self { ptr });
+        state.finish();
+        let Some(engine) = loaded else {
             bail!("{}", cstr_buf_to_string(&err_buf));
-        }
-        Ok(Self { ptr })
+        };
+        Ok(engine)
     }
 
     pub fn info(&self) -> ModelInfo {

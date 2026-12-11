@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# yc: run the end-to-end engine-thread tests on a real model. Args: [test name filter, default live_] [model.gguf, default: installed Nanbeige Q4_K_M]
+set -euo pipefail
+cd "$(dirname "$0")/.."
+filter="${1:-live_}"
+model="${2:-$HOME/.local/share/freakychat/models/Nanbeige__Nanbeige4.3-3B-GGUF/Nanbeige4.3-3B-Q4_K_M.gguf}"
+[ -f "$model" ] || { echo "FAIL: model not found: $model"; exit 1; }
+log="$(mktemp /tmp/freakychat-live-XXXXXX.log)"
+if FREAKY_TEST_MODEL="$model" nice -n 5 cargo test --release "$filter" -- --ignored --nocapture --test-threads 1 >"$log" 2>&1; then
+    grep -E "^(turn|thinking|follow|resumed|stopped|after stop|rejected|Restored)" "$log" | cut -c1-200
+    echo "PASS: $(grep -E '^test result' "$log")"
+    rm -f "$log"
+else
+    grep -E "panicked|^error" -A6 "$log" | cut -c1-600
+    echo "FAIL: full log in $log"
+    exit 1
+fi

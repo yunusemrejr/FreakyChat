@@ -10,7 +10,7 @@ FreakyChat focuses solely on fast, clutter-free local chatting. It downloads com
 
 ![Basil-1B live diffusion crystallization in FreakyChat](docs/preview-basil.png)
 
-![Nanbeige4.3-3B dual-loop chat with dynamic KV compaction](docs/preview-nanbeige.png)
+![Nanbeige4.3-3B dual-loop chat](docs/preview-nanbeige.png)
 
 ![Minimalist HuggingFace Model Hub modal](docs/preview-models.png)
 
@@ -18,11 +18,13 @@ FreakyChat focuses solely on fast, clutter-free local chatting. It downloads com
 
 1. **Custom C++20 Zen 3 SIMD Engine (`engine/`)** — Zero external inference dependencies. Hand-tuned AVX2 + FMA + F16C integer dot-product kernels (`vpmaddubsw` + `vpmaddwd`) for `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `F16`, `BF16`, and `F32`, pure-integer `BlockQ8_K` superblock quantization, load-time `8×4` interleaved repacked GEMM (`RepackedQ4_0x8` / `RepackedQ8_0x8`), 4-token batched `Q4_K`/`Q5_K`/`Q6_K` prefill, single persistent `#pragma omp parallel` fused pipelines, lossless N-gram prompt-lookup speculative decoding (PLD), precomputed RoPE tables, `MADV_HUGEPAGE`, and automatic Linux physical-core topology detection.
 2. **Native Basil-1B `.fcq` Auto-Quantizer** — Standard GGUF runtimes do not run non-autoregressive diffusion language models. FreakyChat reads `Rhine-AI/basil-1b/model.safetensors` via `mmap` and quantizes the backbone to a cached Zen 3 `FCQ-Q4_0` file (~760 MB, keeping embeddings/lm_head at `Q8_0` and norms/adaLN in `F32`) on first load.
-3. **Harness-Level Dynamic Context Adjustments (`src/context.rs`)** —
-   - Live `/proc/meminfo` & `/proc/loadavg` monitoring with automatic RAM-guard thread/context scaling.
-   - `Q8_0` quantized KV cache by default (halves KV RAM and DRAM bandwidth vs FP16 across Nanbeige's 44 looped layers and Basil's 29 schedule steps).
-   - **RoPE-shifted Attention-Sink + Sliding-Window KV Compaction** (`freaky_kv_compact`): preserves system/BOS attention sinks and shifts recent K vectors by `-delta_pos` so relative rotary distances remain intact when compacting long chats.
-   - Automatic historical `<think>...</think>` trace pruning across turns (`preserve_thinking=false`), recovering 60–80% of context budget in multi-turn reasoning chats.
+3. **Long sessions without refills (`src/session.rs`, `src/context.rs`)** — the harness keeps a token-exact record of what the KV cache holds, so the cache is edited instead of rebuilt:
+   - A new turn computes only the new message. The history, however long, stays in the cache.
+   - `<think>…</think>` reasoning is cut out of the cache in place when a reply ends (the following keys are re-rotated to their new RoPE positions), as chat templates drop it from history anyway.
+   - When the context fills up it grows while RAM allows (up to 16,384 tokens by itself); after that the oldest exchanges are dropped from the cache in place. Nothing that is kept is computed again, and the chat says when the model has forgotten turns.
+   - A message that cannot fit is refused before anything changes and handed back to the prompt for editing.
+   - Chats autosave. On exit the KV cache is written next to the chat, so `freakychat --resume` continues without a refill.
+   - `Q8_0` quantized KV cache by default (half the KV RAM and DRAM traffic of FP16), plus a RAM guard that halves context and threads when the machine runs short.
 4. **Minimalist, Colorful, Animated 60fps TUI (`src/tui/`)** — Full-width borderless conversation canvas, signal-driven TrueColor accents (Electric Lime for Basil-1B, Warm Gold for Nanbeige4.3-3B, Sky Cyan for user/stream, Vivid Coral for dynamic context governor events), collapsible `<think>` reasoning blocks, three themes (`prism-ink`, `native-term`, `daylight`), and a sleek `/models` modal for HuggingFace compatibility inspection and resumable pulls.
 
 ## Measured Performance (AMD Ryzen 5 7530U · 6c/12t · Ubuntu · CPU-Only)
@@ -37,6 +39,20 @@ Measured directly on an AMD Ryzen 5 7530U (15W laptop chip, AVX2+FMA+F16C, no de
 | **Basil-1B** (`Rhine-AI/basil-1b`) | `FCQ-Q4_0`, 4× core loops (29 logical), `fast` | 859 ms prefill · **1.31 tok/s** decode | **143–269 ms** prefill · **4.80–5.95 tok/s** decode | **3.2–6.0×** prefill · **3.7–4.5×** decode |
 | **Basil-1B** (`--loops 2`, optional turbo) | `FCQ-Q4_0`, 2× core loops (19 logical), `fast`, `temp 0.6` | — | **148–178 ms** prefill · **6.77–7.45 tok/s** decode | Optional lower-loop mode |
 | **Nanbeige4.3-3B** (`Q4_K_M`) | 2×22 looped (44 logical layers), `Q8_0` KV | 3,174 ms warm prefill · **3.52 tok/s** decode | **762–1,198 ms** warm prefill · **3.93–4.24 tok/s** decode | **2.6–4.2×** prefill · **1.12–1.20×** decode (+ lossless N-gram PLD; 4.32 GB/tok DRAM-bound) |
+
+### Long sessions
+
+Nanbeige4.3-3B on the same laptop with a Windows VM running beside it, 512-token context, 40-token replies (`cargo test --release live_ -- --ignored --nocapture`):
+
+| Turn | Prompt | Tokens computed before the first reply token | Time to first token |
+| --- | --- | --- | --- |
+| 1 | 18 tok | 18 | 1.0 s |
+| 5 | 252 tok | 27 | 2.0 s |
+| 8 | 432 tok | 27 | 1.6 s |
+| 9 (context full, 4 oldest turns dropped) | 384 tok | 27 | 1.7 s |
+| 10 | 444 tok | 27 | 1.6 s |
+
+Computing a prompt from scratch ran at about 18 tok/s in the same session (194 tokens in 10.9 s), so turn 10 would cost about 25 s without the cache.
 
 ## Quick Start
 
@@ -91,7 +107,7 @@ cargo build --release
 | `/pull <id \| owner/repo>` | Check compatibility & download a model from HuggingFace |
 | `/search <query>` | Search HuggingFace Hub for edge models |
 | `/inspect <owner/repo>` | Inspect repo architecture, RAM estimate & Ryzen compatibility |
-| `/ctx [<n> \| compact \| auto]` | Resize context window, trigger RoPE KV compaction, or toggle auto governor |
+| `/ctx [<n> \| trim \| auto]` | Resize the context, drop the oldest half of the cached turns, or toggle automatic growth |
 | `/think [on \| off \| toggle \| show \| hide]` | Set or toggle reasoning generation; show or hide its display |
 | `Ctrl+T` | Collapse / expand `<think>` reasoning blocks |
 | `/mode <fast \| balanced \| stepwise>` | Set Basil-1B diffusion block-commit mode |
@@ -134,7 +150,7 @@ FreakyChat/
 │   └── src/
 │       ├── simd_kernels.{hpp,cpp}     # AVX2+FMA+F16C int8 GEMV/GEMM, RoPE, Q8_0 KV
 │       ├── gguf_loader.{hpp,cpp}      # Zero-copy mmap GGUF v2/v3 parser & tokenizer export
-│       ├── transformer_engine.{hpp,cpp}# Looped (Nanbeige 2x22) & standard GGUF engine + KV compaction
+│       ├── transformer_engine.{hpp,cpp}# Looped (Nanbeige 2x22) & standard GGUF engine, KV edit/resize/snapshot
 │       ├── basil_engine.{hpp,cpp}     # Basil-1B DuoDiT block diffusion + .fcq auto-quantizer
 │       └── freaky_c_api.cpp           # C-ABI implementation, CPUID detection & kernel self-tests
 ├── src/
@@ -142,12 +158,16 @@ FreakyChat/
 │   ├── ffi.rs                         # Safe Rust bindings to libfreaky_engine.a
 │   ├── tokenizer.rs                   # GGUF & HF tokenizers, streaming decode and chat prompts
 │   ├── hf.rs                          # HuggingFace Hub search, compatibility checker & resumable pull
-│   ├── context.rs                     # Harness-level Dynamic Context Governor (/proc telemetry)
+│   ├── session.rs                     # Token-exact KV mirror: append, reasoning cut, growth, context shift
+│   ├── store.rs                       # Saved chats (atomic, owner-only files)
+│   ├── context.rs                     # Initial context choice, RAM guard, <think> pruning of history
 │   └── tui/
 │       ├── theme.rs                   # Signal-driven TrueColor palettes & spectrum interpolation
 │       ├── anim.rs                    # 60fps wordmark wave, Basil crystallization, Nanbeige loop pulse
 │       ├── ui.rs                      # Minimalist 3-zone borderless layout & Hub modal
-│       └── app.rs                     # Async worker thread, slash commands & event loop
+│       ├── input.rs                   # Prompt line editor with history
+│       ├── worker.rs                  # Engine thread: model, KV cache, snapshots, downloads
+│       └── app.rs                     # Event loop, slash commands, saved chats
 ├── build.rs                           # Compiles C++20 engine with OpenMP & native Zen 3 flags
 └── docs/                              # Model guide and TUI screenshots
 ```

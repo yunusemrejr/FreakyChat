@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+# yc: render a TUI preview scene to a PNG. Args: <scene: welcome|basil|nanbeige|models> <out.png> [cols=128] [rows=32]
+import argparse
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+import time
+import unicodedata
+import uuid
+
+from PIL import Image, ImageDraw, ImageFont
+
+BG = (15, 17, 23)
+FG = (215, 218, 224)
+PALETTE = [(0, 0, 0), (128, 0, 0), (0, 128, 0), (128, 128, 0),
+           (0, 0, 128), (128, 0, 128), (0, 128, 128), (192, 192, 192),
+           (128, 128, 128), (255, 0, 0), (0, 255, 0), (255, 255, 0),
+           (0, 0, 255), (255, 0, 255), (0, 255, 255), (255, 255, 255)]
+ESCAPE = re.compile(r'\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()][0-2A-Z]|[ -/]*[@-~])')
+
+
+def color256(n):
+    if not 0 <= n <= 255:
+        raise ValueError('invalid 256-color index')
+    if n < 16:
+        return PALETTE[n]
+    if n < 232:
+        n -= 16
+        levels = (0, 95, 135, 175, 215, 255)
+        return (levels[n // 36], levels[(n // 6) % 6], levels[n % 6])
+    v = 8 + (n - 232) * 10
+    return (v, v, v)
+
+
+def sgr(params, state):
+    # Colon truecolor permits an optional colorspace field.
+    params = re.sub(r'(38|48):2:(?:\d*):', r'\1;2;', params)
+    parts = params.replace(':', ';').split(';') if params else ['0']
+    try:
+        nums = [int(p) if p else 0 for p in parts]
+    except ValueError:
+        return
+    i = 0
+    while i < len(nums):
+        n = nums[i]
+        if n == 0:
+            state.update(fg=FG, bg=BG, bold=False, dim=False)
+        elif n == 1:
+            state['bold'] = True
+        elif n == 2:
+            state['dim'] = True
+        elif n == 22:
+            state['bold'] = state['dim'] = False
+        elif n == 39:
+            state['fg'] = FG
+        elif n == 49:
+            state['bg'] = BG
+        elif 30 <= n <= 37 or 90 <= n <= 97:
+            state['fg'] = PALETTE[n - 30 if n < 90 else n - 90 + 8]
+        elif 40 <= n <= 47 or 100 <= n <= 107:
+            state['bg'] = PALETTE[n - 40 if n < 100 else n - 100 + 8]
+        elif n in (38, 48) and i + 1 < len(nums):
+            key = 'fg' if n == 38 else 'bg'
+            if nums[i + 1] == 5 and i + 2 < len(nums):
+                state[key] = color256(nums[i + 2])
+                i += 2
+            elif nums[i + 1] == 2 and i + 4 < len(nums):
+                rgb = tuple(nums[i + 2:i + 5])
+                if any(v < 0 or v > 255 for v in rgb):
+                    raise ValueError('invalid truecolor value')
+                state[key] = rgb
+                i += 4
+        i += 1
+
+
+def render(capture, cols, rows, output):
+    image = Image.new('RGB', (round(cols * 10.25), rows * 21), BG)
+    draw = ImageDraw.Draw(image)
+    path = '/usr/share/fonts/truetype/dejavu/'
+    fonts = (ImageFont.truetype(path + 'DejaVuSansMono.ttf', 17),
+             ImageFont.truetype(path + 'DejaVuSansMono-Bold.ttf', 17))
+    state = dict(fg=FG, bg=BG, bold=False, dim=False)
+    cells = []
+    row = col = pos = 0
+    while pos < len(capture):
+        if capture[pos] == '\x1b':
+            match = ESCAPE.match(capture, pos)
+            if match:
+                seq = match.group()
+                if seq.startswith('\x1b[') and seq.endswith('m'):
+                    sgr(seq[2:-1], state)
+                pos = match.end()
+                continue
+            pos += 1
+            continue
+        char = capture[pos]
+        pos += 1
+        if char == '\n':
+            row += 1
+            col = 0
+            continue
+        if char == '\r' or unicodedata.category(char).startswith('C'):
+            continue
+        width = 0 if unicodedata.combining(char) else (2 if unicodedata.east_asian_width(char) in ('W', 'F') else 1)
+        if row < rows and col < cols and width:
+            cells.append((col, row, char, width, state.copy()))
+        col += width
+    for col, row, char, width, style in cells:
+        x = round(col * 10.25)
+        x2 = min(image.width, round((col + width) * 10.25))
+        draw.rectangle((x, row * 21, x2 - 1, row * 21 + 20), fill=style['bg'])
+    for col, row, char, width, style in cells:
+        fg, bg = style['fg'], style['bg']
+        if style['dim']:
+            fg = tuple((f + b) // 2 for f, b in zip(fg, bg))
+        draw.text((round(col * 10.25), row * 21), char, font=fonts[style['bold']], fill=fg)
+    image.save(output, format='PNG')
+    return image.size
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Render a canned TUI preview to PNG')
+    parser.add_argument('scene', choices=('welcome', 'basil', 'nanbeige', 'models'))
+    parser.add_argument('output')
+    parser.add_argument('cols', nargs='?', type=int, default=128)
+    parser.add_argument('rows', nargs='?', type=int, default=32)
+    args = parser.parse_args()
+    if not 1 <= args.cols <= 1000 or not 1 <= args.rows <= 1000:
+        parser.error('cols and rows must be between 1 and 1000')
+    repo = Path(__file__).resolve().parent.parent
+    session = 'tui-shot-' + uuid.uuid4().hex
+    command = 'env TERM=xterm-256color COLORTERM=truecolor ' + shlex.join([str(repo / 'target/release/freakychat'), '--preview', args.scene])
+    created = False
+    try:
+        subprocess.run(['tmux', 'new-session', '-d', '-s', session, '-x', str(args.cols), '-y', str(args.rows), command], check=True, capture_output=True)
+        created = True
+        time.sleep(1.5)
+        capture = subprocess.run(['tmux', 'capture-pane', '-t', session, '-e', '-p'], check=True, capture_output=True, text=True).stdout
+    finally:
+        if created:
+            subprocess.run(['tmux', 'kill-session', '-t', session], check=True, capture_output=True)
+    width, height = render(capture, args.cols, args.rows, args.output)
+    print(f'ok {args.output} {width}x{height}')
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        detail = exc.stderr.decode(errors='replace').strip() if isinstance(exc, subprocess.CalledProcessError) and isinstance(exc.stderr, bytes) else (exc.stderr or '') if isinstance(exc, subprocess.CalledProcessError) else ''
+        print(f'error: {exc}{": " + detail if detail else ""}', file=sys.stderr)
+        sys.exit(1)

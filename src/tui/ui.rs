@@ -141,7 +141,7 @@ fn render_subbar(f: &mut Frame, area: Rect, app: &AppState, pal: &Palette) {
         let col = match ev.pressure {
             PressureState::Nominal => pal.mint,
             PressureState::Tight => pal.nanbeige_gold,
-            PressureState::Compacting | PressureState::Guarded => pal.governor_coral,
+            PressureState::NearFull | PressureState::Guarded => pal.governor_coral,
         };
         let line = Line::from(vec![
             Span::styled(" ▸ ", Style::default().fg(col).add_modifier(Modifier::BOLD)),
@@ -852,7 +852,7 @@ fn render_help_modal(f: &mut Frame, area: Rect, app: &AppState, pal: &Palette) {
         ("/pull <id|owner/repo>", "Download a compatible model"),
         ("/search <query>", "Search HuggingFace"),
         ("/inspect <owner/repo>", "Check model compatibility"),
-        ("/ctx [tokens|compact|auto]", "Manage the context window"),
+        ("/ctx [tokens|trim|auto]", "Resize the context, drop old turns, auto on/off"),
         ("/think [on|off|show|hide|toggle]", "Set reasoning options; Ctrl+T toggles display"),
         ("/mode <fast|balanced|stepwise>", "Set Basil-1B decode mode"),
         ("/loops <1..4>", "Set Basil-1B loop depth"),

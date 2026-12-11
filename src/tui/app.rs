@@ -1031,7 +1031,7 @@ fn handle_slash_command(app: &mut AppState, cmd_line: &str, cmd_tx: &Sender<Work
                     app.governor.auto_adjust,
                     app.governor.pruned_think_tokens
                 ));
-            } else if arg == "compact" {
+            } else if arg == "trim" || arg == "compact" {
                 let keep_tokens = (app.governor.kv_used.max(0) as usize / 2).max(128);
                 let _ = cmd_tx.send(WorkerCmd::TrimKv { keep_tokens });
             } else if arg == "auto" {
@@ -1046,7 +1046,7 @@ fn handle_slash_command(app: &mut AppState, cmd_line: &str, cmd_tx: &Sender<Work
                 });
                 app.clock.trigger_flash();
             } else {
-                app.push_system("Usage: /ctx [<tokens>|compact|auto]");
+                app.push_system("Usage: /ctx [<tokens>|trim|auto]");
             }
         }
         "/inspect" => {
@@ -1293,10 +1293,10 @@ fn apply_demo_scene(app: &mut AppState, scene: &str) {
             };
             app.governor.bind_model(&info);
             app.governor.kv_used = 6950;
-            app.governor.pressure = PressureState::Compacting;
+            app.governor.pressure = PressureState::Tight;
             app.governor.last_event = Some(GovernorEvent {
-                summary: "Dynamic KV compact: kept 64 sink + 4505 recent (~2381 tok freed)".into(),
-                pressure: PressureState::Compacting,
+                summary: "Context grew from 4096 to 8192 tokens".into(),
+                pressure: PressureState::Tight,
             });
             app.clock.trigger_flash();
             app.loaded_model = Some(info);
@@ -1312,7 +1312,7 @@ fn apply_demo_scene(app: &mut AppState, scene: &str) {
                 role: MessageRole::Assistant,
                 model_label: "Nanbeige4.3-3B".into(),
                 content: "<think>\nQuantized GEMV streams weights from DRAM once per output token. Two SMT threads on one Zen 3 core split the 32 KiB L1d cache and contend on the same dual-256b FMA pipes without adding memory channels.\n</think>\n\nQuantized matvec during token decode is memory-bandwidth bound, not compute-bound. Running one thread per physical Zen 3 core gives each worker dedicated L1d/L2 capacity and full 256-bit AVX2 issue bandwidth without SMT cache thrashing.".into(),
-                meta_line: Some("48 tok · 11.4 tok/s · prefill 184ms · 1 compact".into()),
+                meta_line: Some("48 tok · 11.4 tok/s · prefill 27 tok in 0.4s".into()),
                 accent_hint: Some(Color::Rgb(251, 191, 36)),
             });
             app.is_generating = true;

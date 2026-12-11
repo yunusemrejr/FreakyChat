@@ -5,7 +5,7 @@ use std::fs;
 pub enum PressureState {
     Nominal,
     Tight,
-    Compacting,
+    NearFull,
     Guarded,
 }
 
@@ -14,7 +14,7 @@ impl PressureState {
         match self {
             Self::Nominal => "OPTIMAL",
             Self::Tight => "ADAPTING",
-            Self::Compacting => "COMPACTING",
+            Self::NearFull => "NEAR FULL",
             Self::Guarded => "RAM-GUARD",
         }
     }
@@ -203,7 +203,7 @@ impl ContextGovernor {
             crate::ffi::set_num_threads(self.active_threads);
         }
         self.pressure = if fill >= 0.9 {
-            PressureState::Compacting
+            PressureState::NearFull
         } else if fill >= 0.65 {
             PressureState::Tight
         } else {

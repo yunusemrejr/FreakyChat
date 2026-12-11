@@ -12,6 +12,7 @@ use crate::store;
 use crate::tokenizer::{ChatPieces, ChatTurn, FreakyTokenizer, StreamDecoder};
 use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,6 +30,8 @@ const RAM_RESERVE_BYTES: u64 = 6 << 30;
 /// A KV snapshot larger than this is not written at exit.
 const SNAPSHOT_MAX_BYTES: u64 = 3 << 29;
 const SNAPSHOT_VERSION: u32 = 1;
+/// Names the KV file of the last chat and says which chat, revision and model it belongs to.
+const SNAPSHOT_MANIFEST: &str = "last.kv.json";
 
 pub enum WorkerCmd {
     LoadLocal {
@@ -178,11 +181,8 @@ struct SnapshotMeta {
     chat_id: u64,
     stamp: u64,
     model_path: PathBuf,
+    kv_file: String,
     session: Session,
-}
-
-fn snapshot_paths(dir: &Path) -> (PathBuf, PathBuf) {
-    (dir.join("last.kv"), dir.join("last.kv.json"))
 }
 
 struct Loaded {
@@ -624,47 +624,66 @@ impl Worker {
     /// Write the cached context to `dir`, replacing the previous snapshot. Without a
     /// cached conversation there is nothing worth keeping and the old snapshot is removed.
     fn save_snapshot(&mut self, chat_id: u64, stamp: u64, dir: &Path) -> Result<()> {
-        let (kv_path, meta_path) = snapshot_paths(dir);
-        // The description goes first: a KV file without one is never loaded.
-        remove_if_present(&meta_path)?;
-        let Some(l) = &mut self.loaded else { return remove_if_present(&kv_path) };
-        let keep = self.session.kv_len();
-        let capacity = l.engine.kv_capacity().max(1) as u64;
-        let bytes = l.engine.kv_bytes() / capacity * keep as u64;
-        if l.info.is_diffusion || keep == 0 || bytes > SNAPSHOT_MAX_BYTES {
-            return remove_if_present(&kv_path);
-        }
-        // The cache may hold tokens past what the session keeps (a reply that is refilled
-        // exactly next turn); the snapshot must hold exactly what the session records.
-        let used = l.engine.kv_used().max(0) as usize;
-        if used > keep {
-            l.engine.kv_remove_range(keep as i32, used as i32)?;
-        }
-        l.engine.kv_save(&kv_path)?;
-        // The cache is derived from a private conversation.
-        std::fs::set_permissions(&kv_path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
-            .with_context(|| format!("restricting {}", kv_path.display()))?;
+        // The cache is derived from a private conversation: owner-only directory and files.
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).with_context(|| format!("creating {}", dir.display()))?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).with_context(|| format!("restricting {}", dir.display()))?;
+        let manifest = dir.join(SNAPSHOT_MANIFEST);
+        // The manifest goes first: a KV file that no manifest names is never loaded.
+        remove_if_present(&manifest)?;
+        let kv_file = self.write_kv_file(dir)?;
+        remove_kv_files_except(dir, kv_file.as_deref())?;
+        let Some(kv_file) = kv_file else { return Ok(()) };
+        let Some(l) = &self.loaded else { return Ok(()) };
         let meta = SnapshotMeta {
             version: SNAPSHOT_VERSION,
             chat_id,
             stamp,
             model_path: l.path.clone(),
+            kv_file,
             session: std::mem::take(&mut self.session),
         };
-        let written = serde_json::to_vec(&meta).map_err(anyhow::Error::from).and_then(|json| store::write_atomic(&meta_path, &json));
+        let written = serde_json::to_vec(&meta).map_err(anyhow::Error::from).and_then(|json| store::write_atomic(&manifest, &json));
         self.session = meta.session;
         written
+    }
+
+    /// Save the cache under a name of its own and return that name; `None` when there is
+    /// nothing to save (no model, a diffusion model, an empty or oversized cache).
+    fn write_kv_file(&mut self, dir: &Path) -> Result<Option<String>> {
+        let Some(l) = &mut self.loaded else { return Ok(None) };
+        let keep = self.session.kv_len();
+        let capacity = l.engine.kv_capacity().max(1) as u64;
+        let bytes = l.engine.kv_bytes() / capacity * keep as u64;
+        if l.info.is_diffusion || keep == 0 || bytes > SNAPSHOT_MAX_BYTES {
+            return Ok(None);
+        }
+        // The cache may hold tokens past what the session keeps (a reply that is refilled
+        // exactly next turn); the snapshot must hold exactly what the session records.
+        let used = l.engine.kv_used().max(0) as usize;
+        if used > keep {
+            l.engine.kv_remove_range(i32::try_from(keep)?, i32::try_from(used)?)?;
+        }
+        if l.engine.kv_used().max(0) as usize != keep {
+            let found = l.engine.kv_used();
+            self.drop_cache();
+            bail!("the cache holds {found} tokens where the session expects {keep}");
+        }
+        let name = format!("last-{:016x}.kv", store::new_chat_id());
+        let path = dir.join(&name);
+        l.engine.kv_save(&path)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).with_context(|| format!("restricting {}", path.display()))?;
+        Ok(Some(name))
     }
 
     /// Load the snapshot in `dir` when it belongs to this chat and model. Returns the
     /// number of restored tokens; 0 when there is no snapshot for this chat.
     fn restore_snapshot(&mut self, chat_id: u64, stamp: u64, epoch: u64, dir: &Path) -> Result<usize> {
-        let (kv_path, meta_path) = snapshot_paths(dir);
+        let manifest = dir.join(SNAPSHOT_MANIFEST);
         let Some(l) = &mut self.loaded else { return Ok(0) };
-        let json = match std::fs::read(&meta_path) {
+        let json = match std::fs::read(&manifest) {
             Ok(json) => json,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-            Err(e) => return Err(e).with_context(|| format!("reading {}", meta_path.display())),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", manifest.display())),
         };
         let meta: SnapshotMeta = serde_json::from_slice(&json).context("snapshot description is damaged")?;
         if meta.version != SNAPSHOT_VERSION
@@ -675,10 +694,13 @@ impl Worker {
         {
             return Ok(0);
         }
+        if !is_kv_file_name(&meta.kv_file) {
+            bail!("snapshot description names an unexpected file");
+        }
         if meta.session.kv_len() > l.engine.kv_capacity().max(0) as usize {
             bail!("it holds {} tokens, more than the current context", meta.session.kv_len());
         }
-        let used = l.engine.kv_load(&kv_path)?.max(0) as usize;
+        let used = l.engine.kv_load(&dir.join(&meta.kv_file))?.max(0) as usize;
         self.session = meta.session.restored(epoch, used);
         if self.session.kv_len() != used {
             // The two files disagree: keep neither.
@@ -687,6 +709,26 @@ impl Worker {
         }
         Ok(used)
     }
+}
+
+/// KV snapshot files are `last-<16 hex digits>.kv`; nothing else is loaded or deleted.
+fn is_kv_file_name(name: &str) -> bool {
+    name.strip_prefix("last-")
+        .and_then(|rest| rest.strip_suffix(".kv"))
+        .is_some_and(|id| id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn remove_kv_files_except(dir: &Path, keep: Option<&str>) -> Result<()> {
+    for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+        let name = entry?.file_name();
+        if let Some(name) = name.to_str()
+            && is_kv_file_name(name)
+            && Some(name) != keep
+        {
+            remove_if_present(&dir.join(name))?;
+        }
+    }
+    Ok(())
 }
 
 /// Tell the session what the engine generated, cutting reasoning out of the cache.
@@ -890,7 +932,7 @@ mod live_tests {
         let Some(mut rig) = Rig::start(2048) else { return };
         let dir = std::env::temp_dir().join(format!("freakychat-live-{}", std::process::id()));
 
-        let thought = rig.reply("What is 17 times 3? Answer in one full sentence, then explain the method in two sentences.", 320, true);
+        let thought = rig.reply("What is 17 times 3? Answer in one sentence, then explain the method in three sentences.", 1500, true);
         report("thinking turn", &thought);
         assert!(thought.text.contains("</think>"), "no reasoning block in: {}", thought.text);
 
@@ -916,7 +958,8 @@ mod live_tests {
         assert!(restored.starts_with("Restored"), "{restored}");
         let resumed = rig.reply("And 17 times 5? One sentence.", 60, false);
         report("resumed", &resumed);
-        assert!(resumed.stats.prefill_tokens <= 32, "a resumed chat refilled its history ({} tokens)", resumed.stats.prefill_tokens);
+        // The new message plus, at most, a short previous answer that is refilled exactly.
+        assert!(resumed.stats.prefill_tokens <= 80, "a resumed chat refilled its history ({} tokens)", resumed.stats.prefill_tokens);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
