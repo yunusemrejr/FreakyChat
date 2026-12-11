@@ -4,7 +4,7 @@ use crate::tui::anim::{
     basil_crystallization_spans, braille_spinner, brand_wordmark_spans, composer_rule_spans,
     context_meter_spans, kinetic_ribbon_spans, nanbeige_loop_pulse,
 };
-use crate::tui::app::{AppState, MessageRole, ModalMode};
+use crate::tui::app::{AppState, ChatMessage, MessageRole, ModalMode};
 use crate::tui::theme::{Palette, ThemeMode};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
@@ -12,7 +12,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Padding, Paragraph};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
-use std::hash::{Hash, Hasher};
+use std::cell::RefCell;
 
 pub fn render_app(f: &mut Frame, app: &AppState) {
     let pal = Palette::for_mode(app.theme_mode);
@@ -171,152 +171,245 @@ fn render_subbar(f: &mut Frame, area: Rect, app: &AppState, pal: &Palette) {
     );
 }
 
-fn render_canvas(f: &mut Frame, area: Rect, app: &AppState, pal: &Palette, light_mode: bool) {
-    if app.messages.is_empty() && !app.is_generating {
-        render_welcome(f, area, app, pal, light_mode);
-        return;
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LayoutKey {
+    width: usize,
+    show_thinking: bool,
+    theme: ThemeMode,
+    accent: Color,
+}
+
+struct CachedMessage {
+    content_len: usize,
+    lines: Vec<Line<'static>>,
+}
+
+#[derive(Default)]
+struct CanvasLayout {
+    key: Option<LayoutKey>,
+    history: Vec<CachedMessage>,
+    line_ends: Vec<usize>,
+    // (history length, streaming byte length) identifies a prefix of one turn.
+    streaming: Option<((usize, usize), Vec<Line<'static>>)>,
+}
+
+/// Layout for append-only history. Call `truncate` before replacing removed messages.
+#[derive(Default)]
+pub struct RenderCache(RefCell<CanvasLayout>);
+
+impl RenderCache {
+    pub fn clear(&self) {
+        *self.0.borrow_mut() = CanvasLayout::default();
     }
 
-    let inner = Rect {
+    pub fn truncate(&self, n_messages: usize) {
+        let mut cache = self.0.borrow_mut();
+        cache.history.truncate(n_messages);
+        cache.line_ends.truncate(n_messages);
+        cache.streaming = None;
+    }
+
+    fn update_history(&self, messages: &[ChatMessage], key: LayoutKey, pal: &Palette) {
+        if self.0.borrow().key != Some(key) {
+            self.clear();
+            self.0.borrow_mut().key = Some(key);
+        }
+        let (cached, keep) = {
+            let cache = self.0.borrow();
+            // A byte-length check catches some accidental edits without reading the text.
+            let common = cache.history.len().min(messages.len());
+            let keep = cache.history[..common].iter().zip(messages)
+                .position(|(entry, msg)| entry.content_len != msg.content.len())
+                .unwrap_or(common);
+            (cache.history.len(), keep)
+        };
+        if keep != cached {
+            self.truncate(keep);
+        }
+        let mut cache = self.0.borrow_mut();
+        let mut end = cache.line_ends.last().copied().unwrap_or(0);
+        for msg in &messages[keep..] {
+            let lines = layout_message(msg, key, pal);
+            end += lines.len();
+            cache.history.push(CachedMessage { content_len: msg.content.len(), lines });
+            cache.line_ends.push(end);
+        }
+    }
+}
+
+fn canvas_inner(area: Rect) -> Rect {
+    Rect {
         x: area.x.saturating_add(2.min(area.width.saturating_sub(1))),
         y: area.y,
         width: area.width.saturating_sub(4).max(1).min(area.width),
         height: area.height,
+    }
+}
+
+fn render_canvas(f: &mut Frame, area: Rect, app: &AppState, pal: &Palette, light_mode: bool) {
+    if app.messages.is_empty() && !app.is_generating {
+        app.render_cache.clear();
+        render_welcome(f, area, app, pal, light_mode);
+        return;
+    }
+
+    let inner = canvas_inner(area);
+    let key = LayoutKey {
+        width: inner.width.saturating_sub(4).max(1) as usize,
+        show_thinking: app.show_thinking,
+        theme: app.theme_mode,
+        accent: active_accent(app, pal),
     };
-
-    let mut lines: Vec<Line> = Vec::new();
-    let wrap_w = inner.width.saturating_sub(4).max(1) as usize;
-    let accent = active_accent(app, pal);
-
-    for (index, msg) in app.messages.iter().enumerate() {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        msg.content.hash(&mut hasher);
-        msg.model_label.hash(&mut hasher);
-        msg.meta_line.hash(&mut hasher);
-        format!("{:?}{:?}", msg.role, msg.accent_hint).hash(&mut hasher);
-        let signature = hasher.finish();
-        let theme = app.theme_mode.name().to_string();
-        if let Some((sig, width, thinking, cached_theme, cached)) = app.rendered_cache.borrow().get(&index) {
-            if *sig == signature && *width == wrap_w && *thinking == app.show_thinking && *cached_theme == theme {
-                lines.extend(cached.clone());
-                continue;
-            }
-        }
-        let start = lines.len();
-        lines.push(Line::raw(""));
-        match msg.role {
-            MessageRole::User => {
-                lines.push(Line::from(vec![
-                    Span::styled("┃ ", Style::default().fg(pal.user_cyan).add_modifier(Modifier::BOLD)),
-                    Span::styled("you", Style::default().fg(pal.user_cyan).add_modifier(Modifier::BOLD)),
-                ]));
-                for wl in wrap_text(&msg.content, wrap_w) {
-                    lines.push(Line::from(vec![
-                        Span::styled("┃ ", Style::default().fg(pal.user_cyan)),
-                        Span::styled(wl, Style::default().fg(pal.fg)),
-                    ]));
-                }
-            }
-            MessageRole::Assistant => {
-                let rail_col = msg.accent_hint.unwrap_or(accent);
-                let mut hdr = vec![
-                    Span::styled("┃ ", Style::default().fg(rail_col).add_modifier(Modifier::BOLD)),
-                    Span::styled(
-                        msg.model_label.clone(),
-                        Style::default().fg(rail_col).add_modifier(Modifier::BOLD),
-                    ),
-                ];
-                if let Some(meta) = &msg.meta_line {
-                    hdr.push(Span::styled(format!("  {meta}"), Style::default().fg(pal.fg_dim)));
-                }
-                lines.push(Line::from(hdr));
-
-                render_content(&mut lines, &msg.content, false, app.show_thinking, wrap_w, rail_col, pal);
-
-            }
-            MessageRole::System => {
-                for wl in wrap_text(&msg.content, wrap_w) {
-                    lines.push(Line::from(vec![
-                        Span::styled("· ", Style::default().fg(pal.governor_coral)),
-                        Span::styled(wl, Style::default().fg(pal.fg_muted)),
-                    ]));
-                }
-            }
-        }
-        app.rendered_cache.borrow_mut().insert(index, (signature, wrap_w, app.show_thinking, theme, lines[start..].to_vec()));
-    }
-
-    // Live streaming / diffusion crystallization block!
+    app.render_cache.update_history(&app.messages, key, pal);
+    let mut cache = app.render_cache.0.borrow_mut();
+    let history_height = cache.line_ends.last().copied().unwrap_or(0);
+    let mut head = Vec::new();
+    let mut tail = Vec::new();
     if app.is_generating {
-        lines.push(Line::raw(""));
-        let model_name = app
-            .loaded_model
-            .as_ref()
-            .map(|m| m.model_name.as_str())
-            .unwrap_or("engine");
+        head.push(Line::raw(""));
+        head.push(stream_header(app, pal, key.accent));
+        append_diffusion_preview(&mut tail, app, pal);
 
-        let mut hdr = vec![
-            Span::styled("┃ ", Style::default().fg(accent).add_modifier(Modifier::BOLD)),
-            Span::styled(
-                format!("{} {} ", braille_spinner(app.clock.tick), model_name),
-                Style::default().fg(accent).add_modifier(Modifier::BOLD),
-            ),
-        ];
-        if let Some(m) = &app.loaded_model {
-            if m.is_diffusion {
-                hdr.push(Span::styled(
-                    format!(
-                        "block #{} · step {}/{} · {}x loop",
-                        app.live_diffusion_block + 1,
-                        app.live_diffusion_step,
-                        m.block_size,
-                        app.basil_loops_effective(m)
-                    ),
-                    Style::default().fg(pal.fg_muted),
-                ));
-            } else if m.n_loops > 1 {
-                hdr.extend(nanbeige_loop_pulse(&app.clock, m.n_loops, pal));
-            } else {
-                hdr.push(Span::styled("streaming", Style::default().fg(pal.fg_muted)));
-            }
+        // New turns append a user message. Within a turn the stream only grows.
+        // A later </think> can reclassify earlier text, so rebuild on growth.
+        let prefix = (app.messages.len(), app.streaming_text.len());
+        if cache.streaming.as_ref().map(|(cached, _)| *cached) != Some(prefix) {
+            let mut lines = Vec::new();
+            render_stream_text(&mut lines, app, key, pal);
+            cache.streaming = Some((prefix, lines));
         }
-        lines.push(Line::from(hdr));
-
-        if !app.streaming_text.is_empty() {
-            render_content(&mut lines, &app.streaming_text, true, app.show_thinking, wrap_w, accent, pal);
-        }
-
-        // Basil-1B Live 32-token Diffusion Crystallization strip!
-        if !app.live_diff_tokens.is_empty() {
-            let (heat, preview) = basil_crystallization_spans(
-                &app.live_diff_tokens,
-                &app.live_diff_conf,
-                &app.live_diff_frozen,
-                &app.clock,
-                pal,
-            );
-            let mut hline = vec![
-                Span::styled("┃ ", Style::default().fg(pal.basil_lime)),
-                Span::styled("denoise ", Style::default().fg(pal.fg_dim)),
-            ];
-            hline.extend(heat);
-            lines.push(Line::from(hline));
-
-            let mut pline = vec![Span::styled("┃ ", Style::default().fg(pal.basil_lime))];
-            pline.extend(preview);
-            lines.push(Line::from(pline));
-        }
+    } else {
+        cache.streaming = None;
     }
-
-    lines.push(Line::raw(""));
+    tail.push(Line::raw(""));
+    let streaming = cache.streaming.as_ref().map_or(&[][..], |(_, lines)| lines.as_slice());
 
     let visible = inner.height as usize;
-    let max_scroll = lines.len().saturating_sub(visible);
+    let total = history_height + head.len() + streaming.len() + tail.len();
+    let max_scroll = total.saturating_sub(visible);
     app.last_max_scroll.set(max_scroll);
     let scroll = if app.auto_scroll { max_scroll } else { app.scroll_offset.min(max_scroll) };
+
     // Slice first so Paragraph's u16 scroll field cannot truncate long histories.
-    let visible_lines: Vec<_> = lines.into_iter().skip(scroll).take(visible).collect();
-    f.render_widget(Paragraph::new(visible_lines).style(Style::default().bg(pal.bg)), inner);
+    let mut lines = Vec::with_capacity(visible.min(total));
+    let first = cache.line_ends.partition_point(|&end| end <= scroll);
+    let first_start = if first == 0 { 0 } else { cache.line_ends[first - 1] };
+    let mut skip = scroll - first_start;
+    for entry in &cache.history[first..] {
+        lines.extend(entry.lines[skip..].iter().take(visible - lines.len()).cloned());
+        if lines.len() == visible {
+            break;
+        }
+        skip = 0;
+    }
+    lines.extend(head.iter().chain(streaming).chain(&tail)
+        .skip(scroll.saturating_sub(history_height)).take(visible - lines.len()).cloned());
+    f.render_widget(Paragraph::new(lines).style(Style::default().bg(pal.bg)), inner);
+}
+
+fn layout_message(msg: &ChatMessage, key: LayoutKey, pal: &Palette) -> Vec<Line<'static>> {
+    let mut lines = vec![Line::raw("")];
+    match msg.role {
+        MessageRole::User => {
+            lines.push(Line::from(vec![
+                Span::styled("┃ ", Style::default().fg(pal.user_cyan).add_modifier(Modifier::BOLD)),
+                Span::styled("you", Style::default().fg(pal.user_cyan).add_modifier(Modifier::BOLD)),
+            ]));
+            for wl in wrap_text(&msg.content, key.width) {
+                lines.push(Line::from(vec![
+                    Span::styled("┃ ", Style::default().fg(pal.user_cyan)),
+                    Span::styled(wl, Style::default().fg(pal.fg)),
+                ]));
+            }
+        }
+        MessageRole::Assistant => {
+            let rail_col = msg.accent_hint.unwrap_or(key.accent);
+            let mut hdr = vec![
+                Span::styled("┃ ", Style::default().fg(rail_col).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    msg.model_label.clone(),
+                    Style::default().fg(rail_col).add_modifier(Modifier::BOLD),
+                ),
+            ];
+            if let Some(meta) = &msg.meta_line {
+                hdr.push(Span::styled(format!("  {meta}"), Style::default().fg(pal.fg_dim)));
+            }
+            lines.push(Line::from(hdr));
+            render_content(&mut lines, &msg.content, false, key.show_thinking, key.width, rail_col, pal);
+        }
+        MessageRole::System => {
+            for wl in wrap_text(&msg.content, key.width) {
+                lines.push(Line::from(vec![
+                    Span::styled("· ", Style::default().fg(pal.governor_coral)),
+                    Span::styled(wl, Style::default().fg(pal.fg_muted)),
+                ]));
+            }
+        }
+    }
+    lines
+}
+
+fn stream_header(app: &AppState, pal: &Palette, accent: Color) -> Line<'static> {
+    let model_name = app
+        .loaded_model
+        .as_ref()
+        .map(|m| m.model_name.as_str())
+        .unwrap_or("engine");
+
+    let mut hdr = vec![
+        Span::styled("┃ ", Style::default().fg(accent).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            format!("{} {} ", braille_spinner(app.clock.tick), model_name),
+            Style::default().fg(accent).add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if let Some(m) = &app.loaded_model {
+        if m.is_diffusion {
+            hdr.push(Span::styled(
+                format!(
+                    "block #{} · step {}/{} · {}x loop",
+                    app.live_diffusion_block + 1,
+                    app.live_diffusion_step,
+                    m.block_size,
+                    app.basil_loops_effective(m)
+                ),
+                Style::default().fg(pal.fg_muted),
+            ));
+        } else if m.n_loops > 1 {
+            hdr.extend(nanbeige_loop_pulse(&app.clock, m.n_loops, pal));
+        } else {
+            hdr.push(Span::styled("streaming", Style::default().fg(pal.fg_muted)));
+        }
+    }
+    Line::from(hdr)
+}
+
+fn render_stream_text(lines: &mut Vec<Line<'static>>, app: &AppState, key: LayoutKey, pal: &Palette) {
+    if !app.streaming_text.is_empty() {
+        render_content(lines, &app.streaming_text, true, key.show_thinking, key.width, key.accent, pal);
+    }
+}
+
+fn append_diffusion_preview(lines: &mut Vec<Line<'static>>, app: &AppState, pal: &Palette) {
+    if !app.live_diff_tokens.is_empty() {
+        let (heat, preview) = basil_crystallization_spans(
+            &app.live_diff_tokens,
+            &app.live_diff_conf,
+            &app.live_diff_frozen,
+            &app.clock,
+            pal,
+        );
+        let mut hline = vec![
+            Span::styled("┃ ", Style::default().fg(pal.basil_lime)),
+            Span::styled("denoise ", Style::default().fg(pal.fg_dim)),
+        ];
+        hline.extend(heat);
+        lines.push(Line::from(hline));
+
+        let mut pline = vec![Span::styled("┃ ", Style::default().fg(pal.basil_lime))];
+        pline.extend(preview);
+        lines.push(Line::from(pline));
+    }
 }
 
 fn render_welcome(f: &mut Frame, area: Rect, app: &AppState, pal: &Palette, light_mode: bool) {
@@ -902,6 +995,244 @@ mod tests {
         assert_eq!(wrap_text("abc", 1), vec!["a", "b", "c"]);
         assert_eq!(wrap_text("abc", 0), vec!["a", "b", "c"]);
     }
+    type LegacyCache = std::collections::HashMap<usize, (u64, usize, bool, String, Vec<Line<'static>>)>;
+
+    // The old canvas path: validate and clone the entire history, then slice it.
+    fn render_canvas_reference(f: &mut Frame, area: Rect, app: &AppState, pal: &Palette, cache: &mut LegacyCache) {
+        use std::hash::{Hash, Hasher};
+
+        if app.messages.is_empty() && !app.is_generating {
+            render_welcome(f, area, app, pal, app.theme_mode == ThemeMode::Daylight);
+            return;
+        }
+        let inner = canvas_inner(area);
+        let key = LayoutKey {
+            width: inner.width.saturating_sub(4).max(1) as usize,
+            show_thinking: app.show_thinking,
+            theme: app.theme_mode,
+            accent: active_accent(app, pal),
+        };
+        let mut lines = Vec::new();
+        for (index, msg) in app.messages.iter().enumerate() {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            msg.content.hash(&mut hasher);
+            msg.model_label.hash(&mut hasher);
+            msg.meta_line.hash(&mut hasher);
+            format!("{:?}{:?}", msg.role, msg.accent_hint).hash(&mut hasher);
+            let signature = hasher.finish();
+            let theme = app.theme_mode.name().to_string();
+            if let Some((sig, width, thinking, cached_theme, cached)) = cache.get(&index) {
+                if *sig == signature && *width == key.width && *thinking == key.show_thinking && *cached_theme == theme {
+                    lines.extend(cached.clone());
+                    continue;
+                }
+            }
+            let start = lines.len();
+            lines.extend(layout_message(msg, key, pal));
+            cache.insert(index, (signature, key.width, key.show_thinking, theme, lines[start..].to_vec()));
+        }
+        if app.is_generating {
+            lines.push(Line::raw(""));
+            lines.push(stream_header(app, pal, key.accent));
+            render_stream_text(&mut lines, app, key, pal);
+            append_diffusion_preview(&mut lines, app, pal);
+        }
+        lines.push(Line::raw(""));
+        let visible = inner.height as usize;
+        let max_scroll = lines.len().saturating_sub(visible);
+        app.last_max_scroll.set(max_scroll);
+        let scroll = if app.auto_scroll { max_scroll } else { app.scroll_offset.min(max_scroll) };
+        let visible_lines: Vec<_> = lines.into_iter().skip(scroll).take(visible).collect();
+        f.render_widget(Paragraph::new(visible_lines).style(Style::default().bg(pal.bg)), inner);
+    }
+
+    fn mixed_history(count: usize) -> AppState {
+        let mut app = AppState::new(crate::ffi::CpuInfo::detect());
+        app.messages.extend((0..count).map(mixed_message));
+        app
+    }
+
+    fn mixed_message(index: usize) -> ChatMessage {
+        let (role, content) = match index % 4 {
+            0 => (MessageRole::User, "日本語 and combining é\nA long line with punctuation, spaces, and 世界 that wraps on both terminals. Repeated wide text: 世界世界世界世界."),
+            1 => (MessageRole::Assistant, "<think>Check the boundaries.\nTry a second line.</think>\nAnswer with `inline` code.\n```rust\n    let wide = \"世界\";\n```"),
+            2 => (MessageRole::System, "Context size changed.\nReady."),
+            _ => (MessageRole::Assistant, "First paragraph.\n\nSecond paragraph with ```inline fence``` and enough words to wrap at a narrow width."),
+        };
+        ChatMessage {
+            role,
+            content: format!("{index}: {content}"),
+            model_label: "test model".into(),
+            meta_line: (index % 4 == 1).then(|| "12 tok/s".into()),
+            accent_hint: (index % 4 == 1).then_some(Color::Yellow),
+        }
+    }
+
+    fn test_model() -> crate::ffi::ModelInfo {
+        crate::ffi::ModelInfo {
+            arch: 100,
+            arch_name: "basil_duodit".into(),
+            model_name: "Basil-1B".into(),
+            quant_label: "FCQ-Q4_0".into(),
+            vocab_size: 65536,
+            hidden_size: 2048,
+            n_layers: 14,
+            n_logical_layers: 29,
+            n_loops: 4,
+            n_heads: 32,
+            n_kv_heads: 32,
+            head_dim: 64,
+            max_context: 16384,
+            active_context: 4096,
+            block_size: 32,
+            bos_token_id: 2,
+            eos_token_id: 3,
+            pad_token_id: 1,
+            kv_quant: 1,
+            weights_bytes: 760_000_000,
+            kv_cache_bytes: 256_000_000,
+            is_diffusion: true,
+            supports_thinking: true,
+        }
+    }
+
+    type TestTerminal = ratatui::Terminal<ratatui::backend::TestBackend>;
+
+    fn test_terminal(width: u16, height: u16) -> TestTerminal {
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap()
+    }
+
+    fn compare_canvas(app: &AppState, actual: &mut TestTerminal, expected: &mut TestTerminal, legacy: &mut LegacyCache) {
+        let pal = Palette::for_mode(app.theme_mode);
+        actual.draw(|f| render_canvas(f, f.area(), app, &pal, app.theme_mode == ThemeMode::Daylight)).unwrap();
+        let max_scroll = app.last_max_scroll.get();
+        expected.draw(|f| render_canvas_reference(f, f.area(), app, &pal, legacy)).unwrap();
+        assert_eq!(max_scroll, app.last_max_scroll.get());
+        assert_eq!(actual.backend().buffer(), expected.backend().buffer());
+    }
+
+    #[test]
+    fn chat_cache_matches_legacy_canvas() {
+        let mut app = mixed_history(40);
+        let mut legacy = LegacyCache::new();
+        for width in [34, 92] {
+            let mut actual = test_terminal(width, 15);
+            let mut expected = test_terminal(width, 15);
+            for thinking in [false, true] {
+                app.show_thinking = thinking;
+                app.auto_scroll = false;
+                for offset in [0, 1, 7, 65, usize::MAX] {
+                    app.scroll_offset = offset;
+                    compare_canvas(&app, &mut actual, &mut expected, &mut legacy);
+                }
+                app.auto_scroll = true;
+                app.scroll_offset = 0;
+                compare_canvas(&app, &mut actual, &mut expected, &mut legacy);
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_cache_matches_every_prefix() {
+        let mut app = mixed_history(4);
+        app.loaded_model = Some(test_model());
+        app.live_diff_tokens = vec!["draft".into()];
+        app.live_diff_conf = vec![0.5];
+        app.live_diff_frozen = vec![0];
+        app.is_generating = true;
+        app.auto_scroll = true;
+        let mut actual = test_terminal(38, 10);
+        let mut expected = test_terminal(38, 10);
+        let mut legacy = LegacyCache::new();
+        for thinking in [false, true] {
+            app.show_thinking = thinking;
+            app.streaming_text.clear();
+            compare_canvas(&app, &mut actual, &mut expected, &mut legacy);
+            for c in "<think>Two lines:
+事情 é</think>
+Answer.
+```rust
+    let x = \"你\";
+```
+```inline``` <think>again</think> done.".chars() {
+                app.streaming_text.push(c);
+                compare_canvas(&app, &mut actual, &mut expected, &mut legacy);
+                app.clock.tick += 3;
+                compare_canvas(&app, &mut actual, &mut expected, &mut legacy);
+            }
+        }
+        // The previous turn need not have drawn a non-generating frame.
+        app.messages.push(mixed_message(0));
+        app.streaming_text = "a".repeat(app.streaming_text.len());
+        compare_canvas(&app, &mut actual, &mut expected, &mut legacy);
+    }
+
+    #[test]
+    fn chat_cache_invalidates_layout_and_history() {
+        let mut app = mixed_history(8);
+        let mut actual = test_terminal(34, 15);
+        let mut expected = test_terminal(34, 15);
+        let mut legacy = LegacyCache::new();
+        compare_canvas(&app, &mut actual, &mut expected, &mut legacy);
+        let mut actual = test_terminal(88, 15);
+        let mut expected = test_terminal(88, 15);
+        compare_canvas(&app, &mut actual, &mut expected, &mut legacy);
+        app.show_thinking = !app.show_thinking;
+        compare_canvas(&app, &mut actual, &mut expected, &mut legacy);
+        app.theme_mode = ThemeMode::Daylight;
+        compare_canvas(&app, &mut actual, &mut expected, &mut legacy);
+
+        // The original cache missed accent changes, so compare to a cold reference.
+        let previous = actual.backend().buffer().clone();
+        let mut model = test_model();
+        model.is_diffusion = false;
+        model.arch_name = "nanbeige".into();
+        app.loaded_model = Some(model);
+        legacy.clear();
+        compare_canvas(&app, &mut actual, &mut expected, &mut legacy);
+        assert_ne!(&previous, actual.backend().buffer());
+
+        // Replace a removed suffix with same-length text, without drawing in between.
+        app.messages.truncate(7);
+        app.render_cache.truncate(7);
+        let mut replacement = mixed_message(7);
+        replacement.content.replace_range(..1, "X");
+        app.messages.push(replacement);
+        compare_canvas(&app, &mut actual, &mut expected, &mut legacy);
+
+        app.messages[0].content.push_str(" extra text");
+        app.auto_scroll = false;
+        app.scroll_offset = 0;
+        compare_canvas(&app, &mut actual, &mut expected, &mut legacy);
+
+        app.messages.clear();
+        app.render_cache.clear();
+        let cache = app.render_cache.0.borrow();
+        assert!(cache.key.is_none() && cache.history.is_empty() && cache.line_ends.is_empty() && cache.streaming.is_none());
+    }
+
+    #[test]
+    fn chat_cache_frame_timing() {
+        let app = mixed_history(2_000);
+        let pal = Palette::for_mode(app.theme_mode);
+        let mut actual = test_terminal(100, 24);
+        let mut expected = test_terminal(100, 24);
+        let mut legacy = LegacyCache::new();
+        compare_canvas(&app, &mut actual, &mut expected, &mut legacy);
+        const FRAMES: u32 = 100;
+        let mut before = std::time::Duration::ZERO;
+        let mut after = std::time::Duration::ZERO;
+        for _ in 0..FRAMES {
+            let start = std::time::Instant::now();
+            expected.draw(|f| render_canvas_reference(f, f.area(), &app, &pal, &mut legacy)).unwrap();
+            before += start.elapsed();
+            let start = std::time::Instant::now();
+            actual.draw(|f| render_canvas(f, f.area(), &app, &pal, false)).unwrap();
+            after += start.elapsed();
+        }
+        println!("2,000 messages, {FRAMES} warm frames per path: before {:?}/frame, after {:?}/frame", before / FRAMES, after / FRAMES);
+    }
+
     #[test]
     fn tiny_terminal_renders_without_panic() {
         use ratatui::{backend::TestBackend, Terminal};

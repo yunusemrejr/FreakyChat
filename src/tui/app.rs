@@ -138,7 +138,7 @@ pub struct AppState {
     pub scroll_offset: usize,
     pub last_max_scroll: std::cell::Cell<usize>,
     pub discard_generation: bool,
-    pub rendered_cache: std::cell::RefCell<std::collections::HashMap<usize, (u64, usize, bool, String, Vec<ratatui::text::Line<'static>>) >>,
+    pub render_cache: crate::tui::ui::RenderCache,
     pub auto_scroll: bool,
     pub is_generating: bool,
     pub is_loading: bool,
@@ -179,7 +179,7 @@ impl AppState {
             scroll_offset: 0,
             last_max_scroll: std::cell::Cell::new(0),
             discard_generation: false,
-            rendered_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
+            render_cache: crate::tui::ui::RenderCache::default(),
             auto_scroll: true,
             is_generating: false,
             is_loading: false,
@@ -999,7 +999,7 @@ fn handle_key(
 
 fn reset_chat(app: &mut AppState) {
     app.messages.clear();
-    app.rendered_cache.borrow_mut().clear();
+    app.render_cache.clear();
     app.streaming_text.clear();
     app.live_diff_tokens.clear();
     app.live_diff_conf.clear();
