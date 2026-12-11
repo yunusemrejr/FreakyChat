@@ -1,5 +1,5 @@
 use crate::context::{ContextAction, ContextGovernor, GovernorEvent, PressureState};
-use crate::ffi::{CpuInfo, FreakyGenParams, ModelInfo, set_num_threads};
+use crate::ffi::{CpuInfo, FreakyGenParams, ModelInfo, StopReason, set_num_threads};
 use crate::hf::{
     CatalogEntry, DownloadProgress, HfInspectResult, LocalModel, ModelFormat, curated_catalog,
     scan_local_models,
@@ -51,6 +51,8 @@ pub struct AppState {
     pub theme_mode: ThemeMode,
     pub clock: AnimClock,
     pub governor: ContextGovernor,
+    /// Changes whenever the conversation is edited other than by appending turns.
+    pub conv_epoch: u64,
     pub loaded_model: Option<ModelInfo>,
     pub loaded_display: String,
     pub local_models: Vec<LocalModel>,
@@ -92,6 +94,7 @@ impl AppState {
             theme_mode: ThemeMode::PrismDark,
             clock: AnimClock::new(),
             governor,
+            conv_epoch: 1,
             loaded_model: None,
             loaded_display: String::new(),
             local_models: scan_local_models(),
@@ -295,7 +298,7 @@ fn handle_worker_event(app: &mut AppState, ev: WorkerEvent) {
                 speed_mb_s: 0.0,
             });
         }
-        WorkerEvent::ModelLoaded { info, display_name } => {
+        WorkerEvent::ModelLoaded { info, display_name, .. } => {
             app.is_loading = false;
             app.active_download = None;
             app.governor.bind_model(&info);
@@ -358,10 +361,11 @@ fn handle_worker_event(app: &mut AppState, ev: WorkerEvent) {
                 stats.generated_tokens,
                 stats.tokens_per_sec,
                 stats.prefill_ms,
-                if stats.kv_compactions > 0 {
-                    format!(" · {} compact", stats.kv_compactions)
-                } else {
-                    String::new()
+                match stats.stop() {
+                    StopReason::Finished => "",
+                    StopReason::MaxTokens => " · reply limit reached",
+                    StopReason::Stopped => " · stopped",
+                    StopReason::ContextFull => " · context full",
                 }
             );
             app.messages.push(ChatMessage {
@@ -394,6 +398,30 @@ fn handle_worker_event(app: &mut AppState, ev: WorkerEvent) {
         }
         WorkerEvent::GenError(e) => {
             app.is_generating = false;
+            app.discard_generation = false;
+            app.streaming_text.clear();
+            app.live_diff_tokens.clear();
+            app.status_toast = Some(e.clone());
+            app.push_system(e);
+        }
+        WorkerEvent::TurnRejected(reason) => {
+            app.is_generating = false;
+            // Nothing was sent to the model: hand the message back for editing.
+            if matches!(app.messages.last(), Some(m) if m.role == MessageRole::User)
+                && let Some(m) = app.messages.pop()
+            {
+                app.input = m.content;
+            }
+            app.status_toast = Some(reason.clone());
+            app.push_system(reason);
+        }
+        WorkerEvent::Context(summary) => {
+            app.governor.last_event = Some(GovernorEvent { summary, saved_tokens: 0, pressure: app.governor.pressure });
+            app.clock.trigger_flash();
+        }
+        WorkerEvent::Fatal(e) => {
+            app.is_generating = false;
+            app.is_loading = false;
             app.discard_generation = false;
             app.streaming_text.clear();
             app.live_diff_tokens.clear();
@@ -565,7 +593,7 @@ fn reset_chat(app: &mut AppState) {
     app.live_diffusion_block = 0;
     app.live_diffusion_step = 0;
     app.governor.pruned_think_tokens = 0;
-    app.governor.compactions = 0;
+    app.conv_epoch += 1;
     app.scroll_offset = 0;
     app.last_max_scroll.set(0);
     app.auto_scroll = true;
@@ -662,27 +690,16 @@ fn handle_slash_command(app: &mut AppState, cmd_line: &str, cmd_tx: &Sender<Work
         "/ctx" => {
             if arg.is_empty() {
                 app.push_system(format!(
-                    "Dynamic Context: {}/{} tok · {} KV · auto={} · compactions={} · pruned_think~{} tok",
+                    "Context: {}/{} tok · {} KV · auto={} · pruned_think~{} tok",
                     app.governor.kv_used,
                     app.governor.active_ctx,
                     if app.governor.kv_quant_q8 { "Q8_0" } else { "F16" },
                     app.governor.auto_adjust,
-                    app.governor.compactions,
                     app.governor.pruned_think_tokens
                 ));
             } else if arg == "compact" {
-                let keep = (app.governor.kv_used / 2).max(128);
-                let _ = cmd_tx.send(WorkerCmd::CompactKv {
-                    sink: app.governor.sink_tokens,
-                    keep_recent: keep,
-                });
-                app.governor.compactions += 1;
-                app.governor.last_event = Some(GovernorEvent {
-                    summary: format!("Manual RoPE KV compact: sink={} + recent={}", app.governor.sink_tokens, keep),
-                    saved_tokens: 0,
-                    pressure: PressureState::Compacting,
-                });
-                app.clock.trigger_flash();
+                let keep_tokens = (app.governor.kv_used.max(0) as usize / 2).max(128);
+                let _ = cmd_tx.send(WorkerCmd::TrimKv { keep_tokens });
             } else if arg == "auto" {
                 app.governor.auto_adjust = !app.governor.auto_adjust;
                 app.status_toast = Some(format!("Auto dynamic context: {}", app.governor.auto_adjust));
@@ -775,25 +792,10 @@ fn submit_user_message(app: &mut AppState, text: String, cmd_tx: &Sender<WorkerC
 
     // Evaluate dynamic context governor BEFORE running the turn!
     let proj_tokens = (est_chars / 3).max(32);
-    let mut reset_kv = false;
-    match app.governor.evaluate_before_turn(proj_tokens, 256) {
-        ContextAction::CompactKv { sink_tokens, keep_recent, .. } => {
-            let _ = cmd_tx.send(WorkerCmd::CompactKv { sink: sink_tokens, keep_recent });
-            app.clock.trigger_flash();
-        }
-        ContextAction::ExpandCtx { new_ctx, .. } => {
-            let kvq = if app.governor.kv_quant_q8 { 1 } else { 0 };
-            let _ = cmd_tx.send(WorkerCmd::ResizeKv { new_ctx, kv_quant: kvq });
-            reset_kv = true;
-            app.clock.trigger_flash();
-        }
-        ContextAction::ShrinkAndThrottle { new_ctx, new_threads, .. } => {
-            set_num_threads(new_threads);
-            let _ = cmd_tx.send(WorkerCmd::ResizeKv { new_ctx, kv_quant: 1 });
-            reset_kv = true;
-            app.clock.trigger_flash();
-        }
-        ContextAction::None => {}
+    if let ContextAction::ShrinkAndThrottle { new_ctx, new_threads, .. } = app.governor.evaluate_before_turn(proj_tokens, 256) {
+        set_num_threads(new_threads);
+        let _ = cmd_tx.send(WorkerCmd::ResizeKv { new_ctx, kv_quant: 1 });
+        app.clock.trigger_flash();
     }
 
     let params = FreakyGenParams {
@@ -808,7 +810,6 @@ fn submit_user_message(app: &mut AppState, text: String, cmd_tx: &Sender<WorkerC
         basil_conf_thresh: 0.0,
         stop_tokens: [0; 8],
         n_stop_tokens: 0,
-        cancel_flag: None,
     };
 
     app.is_generating = true;
@@ -819,9 +820,10 @@ fn submit_user_message(app: &mut AppState, text: String, cmd_tx: &Sender<WorkerC
 
     let _ = cmd_tx.send(WorkerCmd::Generate {
         turns,
+        epoch: app.conv_epoch,
         enable_thinking: app.governor.enable_thinking,
+        auto_ctx: app.governor.auto_adjust,
         params,
-        reset_kv,
     });
 }
 

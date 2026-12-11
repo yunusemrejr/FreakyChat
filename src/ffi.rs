@@ -3,6 +3,7 @@
 use anyhow::{Result, bail};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 #[repr(C)]
 pub struct FreakyEngineOpaque {
@@ -66,7 +67,6 @@ pub struct FreakyGenParams {
     pub basil_conf_thresh: f32,
     pub stop_tokens: [i32; 8],
     pub n_stop_tokens: i32,
-    pub cancel_flag: Option<&'static std::sync::atomic::AtomicU8>,
 }
 
 impl Default for FreakyGenParams {
@@ -83,7 +83,6 @@ impl Default for FreakyGenParams {
             basil_conf_thresh: 0.0,
             stop_tokens: [0; 8],
             n_stop_tokens: 0,
-            cancel_flag: None,
         }
     }
 }
@@ -101,6 +100,78 @@ pub struct FreakyGenStats {
     pub kv_compactions: i32,
     pub forward_passes: i32,
     pub stop_reason: i32,
+    pub prefill_tokens: i32,
+}
+
+/// `FreakyGenParams` as the engine declares it: the settings plus the cancel byte, which
+/// only exists for the duration of one call.
+#[repr(C)]
+struct RawGenParams {
+    params: FreakyGenParams,
+    cancel_flag: *const u8,
+}
+
+impl RawGenParams {
+    fn new(params: &FreakyGenParams, cancel: Option<&AtomicBool>) -> Self {
+        Self {
+            params: params.clone(),
+            cancel_flag: cancel.map_or(std::ptr::null(), |c| c.as_ptr().cast_const().cast()),
+        }
+    }
+}
+
+/// Why generation ended (`FreakyStopReason`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopReason {
+    Finished,
+    MaxTokens,
+    Stopped,
+    ContextFull,
+}
+
+impl FreakyGenStats {
+    pub fn stop(&self) -> StopReason {
+        match self.stop_reason {
+            0 => StopReason::Finished,
+            2 => StopReason::Stopped,
+            3 => StopReason::ContextFull,
+            _ => StopReason::MaxTokens,
+        }
+    }
+}
+
+/// A callback's panic must not unwind into C++: it is caught in the trampoline, generation
+/// is told to stop, and the panic continues once the engine call has returned.
+struct Guarded<F> {
+    f: F,
+    panic: Option<Box<dyn std::any::Any + Send>>,
+}
+
+impl<F> Guarded<F> {
+    fn new(f: F) -> Self {
+        Self { f, panic: None }
+    }
+
+    /// Run `call` on the callback; returns the C "abort" flag (non-zero stops generation).
+    fn run(&mut self, call: impl FnOnce(&mut F) -> bool) -> c_int {
+        if self.panic.is_some() {
+            return 1;
+        }
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| call(&mut self.f))) {
+            Ok(true) => 0,
+            Ok(false) => 1,
+            Err(payload) => {
+                self.panic = Some(payload);
+                1
+            }
+        }
+    }
+
+    fn finish(self) {
+        if let Some(payload) = self.panic {
+            std::panic::resume_unwind(payload);
+        }
+    }
 }
 
 type TokenCb = extern "C" fn(token_id: i32, loop_phase: i32, user_data: *mut c_void) -> c_int;
@@ -152,13 +223,16 @@ unsafe extern "C" {
     fn freaky_kv_bytes(engine: *const FreakyEngineOpaque) -> u64;
     fn freaky_kv_remove_range(engine: *mut FreakyEngineOpaque, start: i32, end: i32) -> i32;
     fn freaky_kv_resize(engine: *mut FreakyEngineOpaque, new_ctx: i32, kv_quant: i32) -> i32;
+    fn freaky_kv_save(engine: *const FreakyEngineOpaque, path: *const c_char) -> i32;
+    fn freaky_kv_load(engine: *mut FreakyEngineOpaque, path: *const c_char) -> i32;
+    fn freaky_last_error() -> *const c_char;
 
     fn freaky_generate_ar(
         engine: *mut FreakyEngineOpaque,
         prompt_tokens: *const i32,
         n_prompt: i32,
         kv_prefix_keep: i32,
-        params: *const FreakyGenParams,
+        params: *const RawGenParams,
         cb: Option<TokenCb>,
         user_data: *mut c_void,
         out_stats: *mut FreakyGenStats,
@@ -168,7 +242,7 @@ unsafe extern "C" {
         engine: *mut FreakyEngineOpaque,
         prompt_tokens: *const i32,
         n_prompt: i32,
-        params: *const FreakyGenParams,
+        params: *const RawGenParams,
         commit_cb: Option<TokenCb>,
         diff_cb: Option<DiffusionCb>,
         user_data: *mut c_void,
@@ -177,6 +251,20 @@ unsafe extern "C" {
 
     fn freaky_benchmark_simd(n_threads: i32) -> f64;
     fn freaky_run_self_tests(report_buf: *mut c_char, report_buf_len: usize) -> i32;
+}
+
+/// The engine's message for the last failed call on this thread.
+fn last_error() -> String {
+    let p = unsafe { freaky_last_error() };
+    if p.is_null() {
+        return String::new();
+    }
+    unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+}
+
+fn path_cstring(path: &Path) -> Result<CString> {
+    use std::os::unix::ffi::OsStrExt;
+    Ok(CString::new(path.as_os_str().as_bytes())?)
 }
 
 pub fn cstr_buf_to_string(buf: &[c_char]) -> String {
@@ -431,49 +519,80 @@ impl Engine {
         unsafe { freaky_kv_bytes(self.ptr) }
     }
 
-    pub fn kv_compact(&mut self, sink_tokens: i32, keep_recent: i32) -> i32 {
-        let used = self.kv_used();
-        if self.info().is_diffusion {
-            return used;
+    /// Drop cached tokens `[start, end)`; returns the new fill.
+    pub fn kv_remove_range(&mut self, start: i32, end: i32) -> Result<i32> {
+        let used = unsafe { freaky_kv_remove_range(self.ptr, start, end) };
+        if used < 0 {
+            bail!("{}", last_error());
         }
-        let start = sink_tokens.clamp(0, used);
-        let end = used.saturating_sub(keep_recent).max(start);
-        unsafe { freaky_kv_remove_range(self.ptr, start, end) }
+        Ok(used)
     }
 
-    pub fn kv_resize(&mut self, new_ctx: i32, kv_quant: i32) -> i32 {
-        unsafe { freaky_kv_resize(self.ptr, new_ctx, kv_quant) }
+    /// Change the context size, keeping the cached tokens while the KV format stays the
+    /// same. Returns the new capacity; on failure the cache is unchanged.
+    pub fn kv_resize(&mut self, new_ctx: i32, kv_quant: i32) -> Result<i32> {
+        let cap = unsafe { freaky_kv_resize(self.ptr, new_ctx, kv_quant) };
+        if cap < 0 {
+            bail!("{}", last_error());
+        }
+        Ok(cap)
     }
 
+    pub fn kv_save(&self, path: &Path) -> Result<()> {
+        let cpath = path_cstring(path)?;
+        if unsafe { freaky_kv_save(self.ptr, cpath.as_ptr()) } != 0 {
+            bail!("{}", last_error());
+        }
+        Ok(())
+    }
+
+    /// Restore a snapshot written by `kv_save`; returns the restored fill. On failure the
+    /// cache is unchanged.
+    pub fn kv_load(&mut self, path: &Path) -> Result<i32> {
+        let cpath = path_cstring(path)?;
+        let used = unsafe { freaky_kv_load(self.ptr, cpath.as_ptr()) };
+        if used < 0 {
+            bail!("{}", last_error());
+        }
+        Ok(used)
+    }
+
+    /// Generate after `prompt`, of which the first `kv_prefix_keep` tokens are already
+    /// cached. Setting `cancel` stops it at the next prefill chunk or token.
     pub fn generate_ar<F>(
         &mut self,
         prompt: &[i32],
         kv_prefix_keep: i32,
         params: &FreakyGenParams,
-        mut on_token: F,
+        cancel: &AtomicBool,
+        on_token: F,
     ) -> Result<FreakyGenStats>
     where
         F: FnMut(i32, i32) -> bool, // return true to continue, false to stop
     {
         extern "C" fn tramp<F: FnMut(i32, i32) -> bool>(tid: i32, lp: i32, ud: *mut c_void) -> c_int {
-            let f = unsafe { &mut *(ud as *mut F) };
-            if f(tid, lp) { 0 } else { 1 }
+            let state = unsafe { &mut *(ud as *mut Guarded<F>) };
+            state.run(|f| f(tid, lp))
         }
+        let n_prompt = i32::try_from(prompt.len())?;
+        let raw = RawGenParams::new(params, Some(cancel));
+        let mut state = Guarded::new(on_token);
         let mut stats = FreakyGenStats::default();
         let rc = unsafe {
             freaky_generate_ar(
                 self.ptr,
                 prompt.as_ptr(),
-                prompt.len() as i32,
+                n_prompt,
                 kv_prefix_keep,
-                params,
+                &raw,
                 Some(tramp::<F>),
-                (&mut on_token as *mut F).cast(),
+                (&mut state as *mut Guarded<F>).cast(),
                 &mut stats,
             )
         };
+        state.finish();
         if rc < 0 {
-            bail!("Autoregressive generation failed (code {rc})");
+            bail!("{}", last_error());
         }
         Ok(stats)
     }
@@ -482,6 +601,7 @@ impl Engine {
         &mut self,
         prompt: &[i32],
         params: &FreakyGenParams,
+        cancel: &AtomicBool,
         on_commit: FT,
         on_diffusion: FD,
     ) -> Result<FreakyGenStats>
@@ -498,8 +618,8 @@ impl Engine {
             _lp: i32,
             ud: *mut c_void,
         ) -> c_int {
-            let st = unsafe { &mut *(ud as *mut State<FT, FD>) };
-            if (st.on_commit)(tid) { 0 } else { 1 }
+            let st = unsafe { &mut *(ud as *mut Guarded<State<FT, FD>>) };
+            st.run(|s| (s.on_commit)(tid))
         }
         extern "C" fn diff_tramp<FT: FnMut(i32) -> bool, FD: FnMut(DiffusionFrame) -> bool>(
             toks: *const i32,
@@ -511,7 +631,7 @@ impl Engine {
             committed: i32,
             ud: *mut c_void,
         ) -> c_int {
-            let st = unsafe { &mut *(ud as *mut State<FT, FD>) };
+            let st = unsafe { &mut *(ud as *mut Guarded<State<FT, FD>>) };
             let n = len.max(0) as usize;
             if n == 0 || toks.is_null() || conf.is_null() || frozen.is_null() {
                 return 0;
@@ -524,25 +644,28 @@ impl Engine {
                 step,
                 committed_so_far: committed,
             };
-            if (st.on_diffusion)(frame) { 0 } else { 1 }
+            st.run(|s| (s.on_diffusion)(frame))
         }
 
-        let mut st = State { on_commit, on_diffusion };
+        let n_prompt = i32::try_from(prompt.len())?;
+        let raw = RawGenParams::new(params, Some(cancel));
+        let mut st = Guarded::new(State { on_commit, on_diffusion });
         let mut stats = FreakyGenStats::default();
         let rc = unsafe {
             freaky_generate_basil(
                 self.ptr,
                 prompt.as_ptr(),
-                prompt.len() as i32,
-                params,
+                n_prompt,
+                &raw,
                 Some(commit_tramp::<FT, FD>),
                 Some(diff_tramp::<FT, FD>),
-                (&mut st as *mut State<FT, FD>).cast(),
+                (&mut st as *mut Guarded<State<FT, FD>>).cast(),
                 &mut stats,
             )
         };
+        st.finish();
         if rc < 0 {
-            bail!("Basil-1B diffusion generation failed (code {rc})");
+            bail!("{}", last_error());
         }
         Ok(stats)
     }

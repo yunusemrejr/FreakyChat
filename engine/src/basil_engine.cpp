@@ -1337,6 +1337,7 @@ int32_t BasilEngine::generate(
 
     FreakyGenStats st{};
     st.prompt_tokens = n_prompt;
+    st.prefill_tokens = n_prompt;
     st.kv_capacity_tokens = x0_kv.max_ctx;
 
     const int n_loops = (params.basil_loops >= 1 && params.basil_loops <= 4) ? params.basil_loops : default_loops;

@@ -1,17 +1,34 @@
 //! The engine thread: owns the model, the tokenizer and the KV cache, and serves
 //! commands from the UI thread over a channel.
 
+use crate::context::HostTelemetry;
 use crate::ffi::{CpuInfo, Engine, FreakyGenParams, FreakyGenStats, ModelInfo, benchmark_simd, run_cpp_self_tests};
 use crate::hf::{
     CatalogEntry, DownloadProgress, HfInspectResult, LocalModel, ModelFormat, download_hf_files,
     inspect_hf_repo, scan_local_models,
 };
-use crate::tokenizer::{ChatTurn, FreakyTokenizer, StreamDecoder};
-use anyhow::Result;
+use crate::session::{CTX_STEP, KvStore, Notice, Prepared, Session, ThinkTokens, TurnError, TurnRequest};
+use crate::store;
+use crate::tokenizer::{ChatPieces, ChatTurn, FreakyTokenizer, StreamDecoder};
+use anyhow::{Context as _, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::thread;
+
+/// Name of the engine thread; the UI's panic hook stays quiet for it because a panic
+/// here is caught and reported as [`WorkerEvent::Fatal`].
+pub const WORKER_THREAD: &str = "freaky-worker";
+
+/// The context never grows past this by itself: attention cost rises with every cached token.
+const AUTO_CTX_CEILING: usize = 16384;
+/// Memory left free for the rest of the machine when the context grows.
+const RAM_RESERVE_BYTES: u64 = 6 << 30;
+/// A KV snapshot larger than this is not written at exit.
+const SNAPSHOT_MAX_BYTES: u64 = 3 << 29;
+const SNAPSHOT_VERSION: u32 = 1;
 
 pub enum WorkerCmd {
     LoadLocal {
@@ -21,21 +38,35 @@ pub enum WorkerCmd {
         basil_quant: i32,
         n_threads: i32,
     },
+    /// Generate a reply to the last turn. `epoch` must change whenever the conversation
+    /// was edited other than by appending turns (clear, load, regenerate).
     Generate {
         turns: Vec<ChatTurn>,
+        epoch: u64,
         enable_thinking: bool,
+        auto_ctx: bool,
         params: FreakyGenParams,
-        reset_kv: bool,
     },
-    CompactKv {
-        sink: i32,
-        keep_recent: i32,
+    /// Drop the oldest turns from the cached context until at most `keep_tokens` remain.
+    TrimKv {
+        keep_tokens: usize,
     },
     ResizeKv {
         new_ctx: i32,
         kv_quant: i32,
     },
     ClearKv,
+    /// Write the cached context of chat `chat_id` into `dir` so a resume need not refill it.
+    SaveSnapshot {
+        chat_id: u64,
+        dir: PathBuf,
+    },
+    /// Restore the snapshot in `dir` if it belongs to chat `chat_id` and the loaded model.
+    RestoreSnapshot {
+        chat_id: u64,
+        epoch: u64,
+        dir: PathBuf,
+    },
     RunBench { threads: i32 },
     PullCatalog {
         entry: CatalogEntry,
@@ -60,9 +91,16 @@ pub enum WorkerEvent {
     BenchResult(String),
     ModelUnloaded,
     GenError(String),
+    /// The turn was not started and nothing changed: the message does not fit the context.
+    TurnRejected(String),
+    /// What the context manager did (grew, dropped old turns, restored a snapshot).
+    Context(String),
+    /// A command panicked. The thread keeps serving, the cached context was dropped.
+    Fatal(String),
     ModelLoaded {
         info: ModelInfo,
         display_name: String,
+        path: PathBuf,
     },
     LoadProgress(f32, String),
     Token(String),
@@ -91,366 +129,778 @@ pub enum WorkerEvent {
     Error(String),
 }
 
+/// The loaded engine's KV cache, as the session policy sees it.
+struct EngineKv<'a> {
+    eng: &'a mut Engine,
+    quant: i32,
+}
+
+impl KvStore for EngineKv<'_> {
+    fn capacity(&self) -> usize {
+        self.eng.kv_capacity().max(0) as usize
+    }
+
+    fn remove_range(&mut self, start: usize, end: usize) -> Result<()> {
+        self.eng.kv_remove_range(i32::try_from(start)?, i32::try_from(end)?).map(|_| ())
+    }
+
+    fn resize(&mut self, new_ctx: usize) -> Result<usize> {
+        Ok(self.eng.kv_resize(i32::try_from(new_ctx)?, self.quant)?.max(0) as usize)
+    }
+}
+
+/// A context of fixed size with nothing cached: fits a prompt by dropping old turns only.
+/// Basil rebuilds its cache every turn, so its prompt is budgeted this way.
+struct FixedContext(usize);
+
+impl KvStore for FixedContext {
+    fn capacity(&self) -> usize {
+        self.0
+    }
+
+    fn remove_range(&mut self, _start: usize, _end: usize) -> Result<()> {
+        Ok(())
+    }
+
+    fn resize(&mut self, _new_ctx: usize) -> Result<usize> {
+        bail!("this context cannot grow")
+    }
+}
+
+/// Describes a KV snapshot file: which chat and model it belongs to and what it holds.
+#[derive(Serialize, Deserialize)]
+struct SnapshotMeta {
+    version: u32,
+    chat_id: u64,
+    model_path: PathBuf,
+    session: Session,
+}
+
+fn snapshot_paths(dir: &Path) -> (PathBuf, PathBuf) {
+    (dir.join("last.kv"), dir.join("last.kv.json"))
+}
+
+struct Loaded {
+    engine: Engine,
+    tokenizer: FreakyTokenizer,
+    info: ModelInfo,
+    name: String,
+    path: PathBuf,
+}
+
+struct Worker {
+    loaded: Option<Loaded>,
+    session: Session,
+    ev_tx: Sender<WorkerEvent>,
+    cancel: Arc<AtomicBool>,
+}
+
 pub fn spawn_worker(
     cmd_rx: Receiver<WorkerCmd>,
     ev_tx: Sender<WorkerEvent>,
     cancel_flag: Arc<AtomicBool>,
 ) -> thread::JoinHandle<()> {
-    thread::spawn(move || {
-        let mut engine: Option<Engine> = None;
-        let mut tokenizer: Option<FreakyTokenizer> = None;
-        let mut loaded_info: Option<ModelInfo> = None;
-        let mut loaded_name = String::new();
-        let mut last_prompt_tokens: Vec<i32> = Vec::new();
-        let mut kv_tokens: Vec<i32> = Vec::new();
-
-        while let Ok(cmd) = cmd_rx.recv() {
-            match cmd {
-                WorkerCmd::Shutdown => break,
-                WorkerCmd::RunBench { threads } => {
-                    let (fails, report) = run_cpp_self_tests();
-                    let gflops = benchmark_simd(threads);
-                    let _ = ev_tx.send(WorkerEvent::BenchResult(format!("C++20 SIMD Kernel Self-Test (fails={fails}) · Zen3 Q4_0 matvec ({threads} threads): {gflops:.2} GFLOP/s\n{}", report.trim())));
+    thread::Builder::new()
+        .name(WORKER_THREAD.into())
+        .spawn(move || {
+            let mut worker = Worker { loaded: None, session: Session::default(), ev_tx, cancel: cancel_flag };
+            while let Ok(cmd) = cmd_rx.recv() {
+                if matches!(cmd, WorkerCmd::Shutdown) {
+                    break;
                 }
-                WorkerCmd::ClearKv => {
-                    if let Some(eng) = &mut engine {
-                        eng.kv_clear();
-                        last_prompt_tokens.clear();
-                        kv_tokens.clear();
-                        let _ = ev_tx.send(WorkerEvent::KvUpdated {
-                            used: eng.kv_used(),
-                            capacity: eng.kv_capacity(),
-                        });
-                    }
+                let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker.handle(cmd)));
+                if let Err(payload) = run {
+                    worker.recover_from_panic(payload.as_ref());
                 }
-                WorkerCmd::CompactKv { sink, keep_recent } => {
-                    if let Some(eng) = &mut engine {
-                        let before_len = kv_tokens.len();
-                        let new_len = eng.kv_compact(sink, keep_recent);
-                        if new_len > 0 && (new_len as usize) < before_len {
-                            let s = (sink.max(0) as usize).min(new_len as usize).min(before_len);
-                            let r = (new_len as usize).saturating_sub(s);
-                            let mut compacted = kv_tokens[..s].to_vec();
-                            let tail_start = before_len.saturating_sub(r);
-                            compacted.extend_from_slice(&kv_tokens[tail_start..]);
-                            kv_tokens = compacted;
-                        } else if new_len <= 0 || (new_len as usize) != before_len {
-                            last_prompt_tokens.clear();
-                            kv_tokens.clear();
-                        }
-                        let _ = ev_tx.send(WorkerEvent::KvUpdated {
-                            used: new_len.max(0),
-                            capacity: eng.kv_capacity(),
-                        });
-                    }
+            }
+        })
+        .expect("the engine thread could not be started")
+}
+
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("unknown panic")
+}
+
+fn notice_text(notice: &Notice) -> String {
+    match notice {
+        Notice::Grew { from, to } => format!("Context grew from {from} to {to} tokens"),
+        Notice::Evicted { turns, tokens } => {
+            format!("Context full: dropped the {turns} oldest turns ({tokens} tokens) from the model's memory")
+        }
+    }
+}
+
+/// How large the cache may grow now, given free memory. Resizing allocates the new cache
+/// before it frees the old one, so the whole new size has to fit beside the reserve.
+fn grow_limit(eng: &Engine, info: &ModelInfo) -> usize {
+    let capacity = eng.kv_capacity().max(0) as u64;
+    if capacity == 0 {
+        return 0;
+    }
+    let per_token = (eng.kv_bytes() / capacity).max(1);
+    let avail = (HostTelemetry::sample().avail_ram_gb * (1u64 << 30) as f64) as u64;
+    let affordable = (avail.saturating_sub(RAM_RESERVE_BYTES) / per_token) as usize;
+    let limit = affordable.min(AUTO_CTX_CEILING).min(info.max_context.max(0) as usize);
+    limit / CTX_STEP * CTX_STEP
+}
+
+impl Worker {
+    fn send(&self, ev: WorkerEvent) {
+        // The UI may already be gone at shutdown; there is nobody left to tell.
+        let _ = self.ev_tx.send(ev);
+    }
+
+    fn send_kv(&self) {
+        if let Some(l) = &self.loaded {
+            self.send(WorkerEvent::KvUpdated { used: l.engine.kv_used(), capacity: l.engine.kv_capacity() });
+        }
+    }
+
+    /// Drop the cached context: its content no longer matches what the session records.
+    fn drop_cache(&mut self) {
+        self.session.invalidate();
+        if let Some(l) = &mut self.loaded {
+            l.engine.kv_clear();
+        }
+        self.send_kv();
+    }
+
+    fn recover_from_panic(&mut self, payload: &(dyn std::any::Any + Send)) {
+        self.drop_cache();
+        self.send(WorkerEvent::Fatal(format!("Engine thread error: {}", panic_text(payload))));
+    }
+
+    fn handle(&mut self, cmd: WorkerCmd) {
+        match cmd {
+            WorkerCmd::Shutdown => {}
+            WorkerCmd::RunBench { threads } => {
+                let (fails, report) = run_cpp_self_tests();
+                let gflops = benchmark_simd(threads);
+                self.send(WorkerEvent::BenchResult(format!("C++20 SIMD Kernel Self-Test (fails={fails}) · Zen3 Q4_0 matvec ({threads} threads): {gflops:.2} GFLOP/s\n{}", report.trim())));
+            }
+            WorkerCmd::ClearKv => {
+                self.session.reset();
+                if let Some(l) = &mut self.loaded {
+                    l.engine.kv_clear();
                 }
-                WorkerCmd::ResizeKv { new_ctx, kv_quant } => {
-                    if let Some(eng) = &mut engine {
-                        let cap = eng.kv_resize(new_ctx, kv_quant);
-                        if cap < 0 {
-                            let _ = ev_tx.send(WorkerEvent::Error("KV resize failed".into()));
-                        } else {
-                            last_prompt_tokens.clear();
-                            kv_tokens.clear();
-                            let _ = ev_tx.send(WorkerEvent::KvUpdated { used: eng.kv_used(), capacity: cap });
-                        }
+                self.send_kv();
+            }
+            WorkerCmd::TrimKv { keep_tokens } => self.trim(keep_tokens),
+            WorkerCmd::ResizeKv { new_ctx, kv_quant } => {
+                let Some(l) = &mut self.loaded else { return };
+                match l.engine.kv_resize(new_ctx, kv_quant) {
+                    Ok(_) => {
+                        l.info = l.engine.info();
+                        self.session.after_resize(l.engine.kv_used().max(0) as usize);
+                        self.send_kv();
                     }
+                    Err(e) => self.send(WorkerEvent::Error(format!("Context resize failed: {e}"))),
                 }
-                WorkerCmd::LoadLocal {
-                    model,
-                    n_ctx,
-                    kv_quant,
-                    basil_quant,
-                    n_threads,
-                } => {
-                    let _ = ev_tx.send(WorkerEvent::Status(format!("Loading {}…", model.display_name)));
-                    // Drop old engine before mapping new one to keep RAM low!
-                    engine = None;
-                    tokenizer = None;
-                    loaded_info = None;
-                    last_prompt_tokens.clear();
-                    kv_tokens.clear();
-
-                    let res: Result<(Engine, FreakyTokenizer)> = (|| match model.format {
-                        ModelFormat::Gguf => {
-                            let eng = Engine::load_gguf(&model.path, n_ctx, kv_quant, n_threads)?;
-                            let tok_json = eng
-                                .export_gguf_tokenizer_json()
-                                .ok_or_else(|| anyhow::anyhow!("GGUF missing embedded tokenizer"))?;
-                            let tok = FreakyTokenizer::from_gguf_json(&tok_json)?;
-                            Ok((eng, tok))
-                        }
-                        ModelFormat::BasilDiffusion => {
-                            let tx_p = ev_tx.clone();
-                            let eng = Engine::load_basil(&model.path, n_ctx, basil_quant, n_threads, |p, stage| {
-                                let _ = tx_p.send(WorkerEvent::LoadProgress(p, stage.to_string()));
-                            })?;
-                            let tok_path = if model.path.join("tokenizer/tokenizer.json").is_file() {
-                                model.path.join("tokenizer/tokenizer.json")
-                            } else {
-                                model.path.join("tokenizer.json")
-                            };
-                            let tok = FreakyTokenizer::from_hf_tokenizer_json(&tok_path)?;
-                            Ok((eng, tok))
-                        }
-                    })();
-
-                    match res {
-                        Ok((eng, tok)) => {
-                            let info = eng.info();
-                            loaded_name = model.display_name.clone();
-                            loaded_info = Some(info.clone());
-                            engine = Some(eng);
-                            tokenizer = Some(tok);
-                            let _ = ev_tx.send(WorkerEvent::ModelLoaded {
-                                info,
-                                display_name: loaded_name.clone(),
-                            });
-                        }
-                        Err(e) => {
-                            let _ = ev_tx.send(WorkerEvent::ModelUnloaded);
-                            let _ = ev_tx.send(WorkerEvent::Error(format!("Load failed: {e}")));
-                        }
-                    }
+            }
+            WorkerCmd::SaveSnapshot { chat_id, dir } => {
+                if let Err(e) = self.save_snapshot(chat_id, &dir) {
+                    self.send(WorkerEvent::Error(format!("Cached context not saved: {e:#}")));
                 }
-                WorkerCmd::Generate {
-                    turns,
-                    enable_thinking,
-                    mut params,
-                    reset_kv,
-                } => {
-                    let (Some(eng), Some(tok), Some(info)) = (&mut engine, &tokenizer, &loaded_info) else {
-                        let _ = ev_tx.send(WorkerEvent::GenError("No model loaded. Run /models to load or pull one.".into()));
-                        continue;
-                    };
-
-                    let built = tok.build_chat_prompt(&turns, info.is_diffusion, enable_thinking);
-                    let prompt_tokens = built.tokens;
-                    let extra_stops = built.stop_ids;
-                    let prefix = if built.prefilled_think { "<think>\n" } else { "" };
-                    if !prefix.is_empty() { let _ = ev_tx.send(WorkerEvent::Token(prefix.into())); }
-                    let mut decoder = StreamDecoder::default();
-                    let n_stops = extra_stops.len().min(8);
-                    for (i, &sid) in extra_stops.iter().take(n_stops).enumerate() {
-                        params.stop_tokens[i] = sid;
-                    }
-                    params.n_stop_tokens = n_stops as i32;
-
-                    let mut gen_ids: Vec<i32> = Vec::new();
-                    let mut ar_engine_prompt: Vec<i32> = Vec::new();
-                    let result = if info.is_diffusion {
-                        let tx_c = ev_tx.clone();
-                        let tx_d = ev_tx.clone();
-                        let cf_c = cancel_flag.clone();
-                        let cf_d = cancel_flag.clone();
-                        eng.generate_basil(
-                            &prompt_tokens,
-                            &params,
-                            |tid| {
-                                gen_ids.push(tid);
-                                let piece = decoder.push(tok, tid);
-                                if !piece.is_empty() {
-                                    let _ = tx_c.send(WorkerEvent::Token(piece));
-                                }
-                                !cf_c.load(Ordering::Relaxed)
-                            },
-                            |frame| {
-                                let mut preview_decoder = StreamDecoder::default();
-                                let strs: Vec<String> = frame
-                                    .tokens
-                                    .iter()
-                                    .map(|&tid| {
-                                        let s = preview_decoder.push(tok, tid);
-                                        if s.is_empty() { "·".into() } else { s }
-                                    })
-                                    .collect();
-                                let _ = tx_d.send(WorkerEvent::DiffusionStep {
-                                    tokens: strs,
-                                    conf: frame.conf,
-                                    frozen: frame.frozen,
-                                    block_index: frame.block_index,
-                                    step: frame.step,
-                                });
-                                !cf_d.load(Ordering::Relaxed)
-                            },
-                        )
+            }
+            WorkerCmd::RestoreSnapshot { chat_id, epoch, dir } => match self.restore_snapshot(chat_id, epoch, &dir) {
+                Ok(0) => {}
+                Ok(tokens) => {
+                    self.send_kv();
+                    self.send(WorkerEvent::Context(format!("Restored {tokens} cached tokens: no refill needed")));
+                }
+                Err(e) => self.send(WorkerEvent::Context(format!("Cached context not restored ({e:#}); it is refilled on the next message"))),
+            },
+            WorkerCmd::LoadLocal { model, n_ctx, kv_quant, basil_quant, n_threads } => {
+                self.load(model, n_ctx, kv_quant, basil_quant, n_threads)
+            }
+            WorkerCmd::Generate { turns, epoch, enable_thinking, auto_ctx, params } => {
+                self.generate(turns, epoch, enable_thinking, auto_ctx, params)
+            }
+        WorkerCmd::InspectRepo { repo_id, cpu } => {
+            let _ = self.ev_tx.send(WorkerEvent::Status(format!("Inspecting {repo_id} on HuggingFace…")));
+            match inspect_hf_repo(&repo_id, &cpu) {
+                Ok(res) => { let _ = self.ev_tx.send(WorkerEvent::InspectResult(res)); }
+                Err(e) => { let _ = self.ev_tx.send(WorkerEvent::Error(format!("HF inspect failed: {e}"))); }
+            }
+        }
+        WorkerCmd::SearchHf { query } => {
+            let _ = self.ev_tx.send(WorkerEvent::Status(format!("Searching HuggingFace for '{query}'…")));
+            match crate::hf::search_hf_models(&query, 8) {
+                Ok(hits) => {
+                    let summary = if hits.is_empty() {
+                        format!("No HuggingFace models matched '{query}'.")
                     } else {
-                        // Preserve compacted KV across turns: when the new turn purely appends onto
-                        // `last_prompt_tokens`, feed `[kv_tokens, new_tail]` with `prefix_keep = kv_tokens.len()`.
-                        let kv_used_now = eng.kv_used().max(0) as usize;
-                        let (eng_prompt, prefix_keep): (&[i32], i32) = if reset_kv {
-                            (&prompt_tokens, 0)
-                        } else if !last_prompt_tokens.is_empty()
-                            && !kv_tokens.is_empty()
-                            && kv_tokens.len() <= kv_used_now
-                            && prompt_tokens.len() > last_prompt_tokens.len()
-                            && prompt_tokens.starts_with(&last_prompt_tokens)
-                        {
-                            ar_engine_prompt.clear();
-                            ar_engine_prompt.extend_from_slice(&kv_tokens);
-                            ar_engine_prompt.extend_from_slice(&prompt_tokens[last_prompt_tokens.len()..]);
-                            (&ar_engine_prompt, kv_tokens.len() as i32)
-                        } else if kv_tokens == last_prompt_tokens {
-                            let common = last_prompt_tokens
-                                .iter()
-                                .zip(prompt_tokens.iter())
-                                .take_while(|(a, b)| a == b)
-                                .count();
-                            (&prompt_tokens, common.min(kv_used_now) as i32)
-                        } else {
-                            (&prompt_tokens, 0)
-                        };
-
-                        let tx_t = ev_tx.clone();
-                        let cf_t = cancel_flag.clone();
-                        eng.generate_ar(eng_prompt, prefix_keep, &params, |tid, _lp| {
-                            gen_ids.push(tid);
-                            let piece = decoder.push(tok, tid);
-                            if !piece.is_empty() {
-                                let _ = tx_t.send(WorkerEvent::Token(piece));
-                            }
-                            !cf_t.load(Ordering::Relaxed)
-                        })
-                    };
-
-                    match result {
-                        Ok(stats) => {
-                            let tail = decoder.flush(tok);
-                            if !tail.is_empty() { let _ = ev_tx.send(WorkerEvent::Token(tail)); }
-                            let full_text = format!("{}{}", prefix, tok.decode(&gen_ids));
-                            let kv_used_after = eng.kv_used().max(0) as usize;
-                            // Maintain exact invariant: kv_tokens.len() == eng.kv_used().
-                            // On max_new/abort, the final emitted token was not forwarded into KV,
-                            // so only the forwarded prefix `gen_ids[..fwd_gen]` enters kv_tokens & last_prompt_tokens.
-                            if !info.is_diffusion && stats.kv_compactions == 0 {
-                                let base_eng_len = if !ar_engine_prompt.is_empty() {
-                                    ar_engine_prompt.len()
+                        let lines: Vec<String> = hits
+                            .into_iter()
+                            .map(|(id, tags)| {
+                                let tag = if tags.iter().any(|t| t == "basil_duodit") {
+                                    "[Basil]"
+                                } else if tags.iter().any(|t| t == "gguf") {
+                                    "[GGUF]"
                                 } else {
-                                    prompt_tokens.len()
+                                    "[HF]"
                                 };
-                                if kv_used_after >= base_eng_len && kv_used_after <= base_eng_len + gen_ids.len() {
-                                    let fwd_gen = kv_used_after - base_eng_len;
-                                    if !ar_engine_prompt.is_empty() {
-                                        kv_tokens = ar_engine_prompt;
-                                        kv_tokens.extend_from_slice(&gen_ids[..fwd_gen]);
-                                        last_prompt_tokens = prompt_tokens;
-                                        last_prompt_tokens.extend_from_slice(&gen_ids[..fwd_gen]);
-                                    } else {
-                                        kv_tokens = prompt_tokens;
-                                        kv_tokens.extend_from_slice(&gen_ids[..fwd_gen]);
-                                        last_prompt_tokens = kv_tokens.clone();
-                                    }
-                                } else {
-                                    last_prompt_tokens.clear();
-                                    kv_tokens.clear();
-                                }
-                            } else {
-                                last_prompt_tokens.clear();
-                                kv_tokens.clear();
-                            }
-                            let _ = ev_tx.send(WorkerEvent::KvUpdated {
-                                used: eng.kv_used(),
-                                capacity: eng.kv_capacity(),
-                            });
-                            let _ = ev_tx.send(WorkerEvent::GenerationDone {
-                                full_text,
-                                stats,
-                                model_label: loaded_name.clone(),
-                            });
-                        }
-                        Err(e) => {
-                            let _ = ev_tx.send(WorkerEvent::GenError(format!("Generation error: {e}")));
-                        }
-                    }
+                                format!("  {id} {tag}")
+                            })
+                            .collect();
+                        format!("HuggingFace results for '{query}' (use /inspect or /pull):\n{}", lines.join("\n"))
+                    };
+                    let _ = self.ev_tx.send(WorkerEvent::Status(format!("Found results for '{query}'")));
+                    let _ = self.ev_tx.send(WorkerEvent::Info(summary));
                 }
-                WorkerCmd::InspectRepo { repo_id, cpu } => {
-                    let _ = ev_tx.send(WorkerEvent::Status(format!("Inspecting {repo_id} on HuggingFace…")));
-                    match inspect_hf_repo(&repo_id, &cpu) {
-                        Ok(res) => { let _ = ev_tx.send(WorkerEvent::InspectResult(res)); }
-                        Err(e) => { let _ = ev_tx.send(WorkerEvent::Error(format!("HF inspect failed: {e}"))); }
-                    }
+                Err(e) => { let _ = self.ev_tx.send(WorkerEvent::Error(format!("HF search failed: {e}"))); }
+            }
+        }
+        WorkerCmd::PullCatalog { entry } => {
+            let _ = self.ev_tx.send(WorkerEvent::Status(format!("Pulling {} from HuggingFace…", entry.repo_id)));
+            let tx_p = self.ev_tx.clone();
+            match download_hf_files(&entry.repo_id, &entry.files, |prog| {
+                let _ = tx_p.send(WorkerEvent::DownloadTick(prog));
+            }) {
+                Ok(_) => {
+                    let locals = scan_local_models();
+                    let _ = self.ev_tx.send(WorkerEvent::DownloadFinished {
+                        repo_id: entry.repo_id,
+                        local_models: locals,
+                    });
                 }
-                WorkerCmd::SearchHf { query } => {
-                    let _ = ev_tx.send(WorkerEvent::Status(format!("Searching HuggingFace for '{query}'…")));
-                    match crate::hf::search_hf_models(&query, 8) {
-                        Ok(hits) => {
-                            let summary = if hits.is_empty() {
-                                format!("No HuggingFace models matched '{query}'.")
-                            } else {
-                                let lines: Vec<String> = hits
-                                    .into_iter()
-                                    .map(|(id, tags)| {
-                                        let tag = if tags.iter().any(|t| t == "basil_duodit") {
-                                            "[Basil]"
-                                        } else if tags.iter().any(|t| t == "gguf") {
-                                            "[GGUF]"
-                                        } else {
-                                            "[HF]"
-                                        };
-                                        format!("  {id} {tag}")
-                                    })
-                                    .collect();
-                                format!("HuggingFace results for '{query}' (use /inspect or /pull):\n{}", lines.join("\n"))
-                            };
-                            let _ = ev_tx.send(WorkerEvent::Status(format!("Found results for '{query}'")));
-                            let _ = ev_tx.send(WorkerEvent::Info(summary));
-                        }
-                        Err(e) => { let _ = ev_tx.send(WorkerEvent::Error(format!("HF search failed: {e}"))); }
-                    }
+                Err(e) => {
+                    let _ = self.ev_tx.send(WorkerEvent::Error(format!("Download failed: {e}")));
                 }
-                WorkerCmd::PullCatalog { entry } => {
-                    let _ = ev_tx.send(WorkerEvent::Status(format!("Pulling {} from HuggingFace…", entry.repo_id)));
-                    let tx_p = ev_tx.clone();
-                    match download_hf_files(&entry.repo_id, &entry.files, |prog| {
+            }
+        }
+        WorkerCmd::PullRepo { repo_id, cpu } => {
+            let _ = self.ev_tx.send(WorkerEvent::Status(format!("Checking compatibility for {repo_id}…")));
+            match inspect_hf_repo(&repo_id, &cpu) {
+                Ok(insp) => {
+                    let _ = self.ev_tx.send(WorkerEvent::InspectResult(insp.clone()));
+                    if !insp.compat.is_supported() || insp.recommended_files.is_empty() {
+                        let _ = self.ev_tx.send(WorkerEvent::Error(format!(
+                            "Blocked download: {} — {}",
+                            insp.compat.label(),
+                            insp.notes
+                        )));
+                        return;
+                    }
+                    let tx_p = self.ev_tx.clone();
+                    match download_hf_files(&insp.repo_id, &insp.recommended_files, |prog| {
                         let _ = tx_p.send(WorkerEvent::DownloadTick(prog));
                     }) {
                         Ok(_) => {
                             let locals = scan_local_models();
-                            let _ = ev_tx.send(WorkerEvent::DownloadFinished {
-                                repo_id: entry.repo_id,
+                            let _ = self.ev_tx.send(WorkerEvent::DownloadFinished {
+                                repo_id: insp.repo_id,
                                 local_models: locals,
                             });
                         }
                         Err(e) => {
-                            let _ = ev_tx.send(WorkerEvent::Error(format!("Download failed: {e}")));
+                            let _ = self.ev_tx.send(WorkerEvent::Error(format!("Download failed: {e}")));
                         }
                     }
                 }
-                WorkerCmd::PullRepo { repo_id, cpu } => {
-                    let _ = ev_tx.send(WorkerEvent::Status(format!("Checking compatibility for {repo_id}…")));
-                    match inspect_hf_repo(&repo_id, &cpu) {
-                        Ok(insp) => {
-                            let _ = ev_tx.send(WorkerEvent::InspectResult(insp.clone()));
-                            if !insp.compat.is_supported() || insp.recommended_files.is_empty() {
-                                let _ = ev_tx.send(WorkerEvent::Error(format!(
-                                    "Blocked download: {} — {}",
-                                    insp.compat.label(),
-                                    insp.notes
-                                )));
-                                continue;
-                            }
-                            let tx_p = ev_tx.clone();
-                            match download_hf_files(&insp.repo_id, &insp.recommended_files, |prog| {
-                                let _ = tx_p.send(WorkerEvent::DownloadTick(prog));
-                            }) {
-                                Ok(_) => {
-                                    let locals = scan_local_models();
-                                    let _ = ev_tx.send(WorkerEvent::DownloadFinished {
-                                        repo_id: insp.repo_id,
-                                        local_models: locals,
-                                    });
-                                }
-                                Err(e) => {
-                                    let _ = ev_tx.send(WorkerEvent::Error(format!("Download failed: {e}")));
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            let _ = ev_tx.send(WorkerEvent::Error(format!("HF inspect failed: {e}")));
-                        }
-                    }
+                Err(e) => {
+                    let _ = self.ev_tx.send(WorkerEvent::Error(format!("HF inspect failed: {e}")));
                 }
             }
         }
-    })
+        }
+    }
+
+    fn load(&mut self, model: LocalModel, n_ctx: i32, kv_quant: i32, basil_quant: i32, n_threads: i32) {
+        self.send(WorkerEvent::Status(format!("Loading {}…", model.display_name)));
+        // Free the old model before mapping the new one: both may not fit in memory.
+        self.loaded = None;
+        self.session.reset();
+
+        let res: Result<(Engine, FreakyTokenizer)> = (|| match model.format {
+            ModelFormat::Gguf => {
+                let eng = Engine::load_gguf(&model.path, n_ctx, kv_quant, n_threads)?;
+                let tok_json = eng
+                    .export_gguf_tokenizer_json()
+                    .ok_or_else(|| anyhow::anyhow!("GGUF missing embedded tokenizer"))?;
+                let tok = FreakyTokenizer::from_gguf_json(&tok_json)?;
+                Ok((eng, tok))
+            }
+            ModelFormat::BasilDiffusion => {
+                let tx_p = self.ev_tx.clone();
+                let eng = Engine::load_basil(&model.path, n_ctx, basil_quant, n_threads, |p, stage| {
+                    let _ = tx_p.send(WorkerEvent::LoadProgress(p, stage.to_string()));
+                })?;
+                let tok_path = if model.path.join("tokenizer/tokenizer.json").is_file() {
+                    model.path.join("tokenizer/tokenizer.json")
+                } else {
+                    model.path.join("tokenizer.json")
+                };
+                let tok = FreakyTokenizer::from_hf_tokenizer_json(&tok_path)?;
+                Ok((eng, tok))
+            }
+        })();
+
+        match res {
+            Ok((engine, tokenizer)) => {
+                let info = engine.info();
+                self.send(WorkerEvent::ModelLoaded {
+                    info: info.clone(),
+                    display_name: model.display_name.clone(),
+                    path: model.path.clone(),
+                });
+                self.loaded = Some(Loaded { engine, tokenizer, info, name: model.display_name, path: model.path });
+            }
+            Err(e) => {
+                self.send(WorkerEvent::ModelUnloaded);
+                self.send(WorkerEvent::Error(format!("Load failed: {e}")));
+            }
+        }
+    }
+
+    fn trim(&mut self, keep_tokens: usize) {
+        let Some(l) = &mut self.loaded else { return };
+        if l.info.is_diffusion {
+            self.send(WorkerEvent::Context("This model rebuilds its context every turn: nothing to drop".into()));
+            return;
+        }
+        let mut kv = EngineKv { eng: &mut l.engine, quant: l.info.kv_quant };
+        match self.session.trim_to(&mut kv, keep_tokens) {
+            Ok((0, _)) => self.send(WorkerEvent::Context("Nothing to drop: the context holds one exchange or less".into())),
+            Ok((turns, tokens)) => {
+                self.send_kv();
+                self.send(WorkerEvent::Context(notice_text(&Notice::Evicted { turns, tokens })));
+            }
+            Err(e) => {
+                self.drop_cache();
+                self.send(WorkerEvent::Error(format!("Context trim failed, cache cleared: {e}")));
+            }
+        }
+    }
+
+    fn generate(&mut self, turns: Vec<ChatTurn>, epoch: u64, enable_thinking: bool, auto_ctx: bool, mut params: FreakyGenParams) {
+        let Some(l) = &mut self.loaded else {
+            self.send(WorkerEvent::GenError("No model loaded. Run /models to load or pull one.".into()));
+            return;
+        };
+        if turns.is_empty() {
+            self.send(WorkerEvent::GenError("Nothing to answer: the conversation is empty.".into()));
+            return;
+        }
+        let tok = &l.tokenizer;
+        let is_diffusion = l.info.is_diffusion;
+        let pieces = tok.chat_pieces(is_diffusion, enable_thinking);
+        let n_stops = pieces.stop_ids.len().min(params.stop_tokens.len());
+        params.stop_tokens[..n_stops].copy_from_slice(&pieces.stop_ids[..n_stops]);
+        params.n_stop_tokens = n_stops as i32;
+        if params.max_new_tokens <= 0 {
+            params.max_new_tokens = FreakyGenParams::default().max_new_tokens;
+        }
+
+        let encode_turn = |i: usize| (tok.encode_turn(&turns[i], is_diffusion), turns[i].role == "assistant");
+        let request = |grow_limit: usize| TurnRequest {
+            epoch,
+            turn_count: turns.len(),
+            encode_turn: &encode_turn,
+            head: &pieces.head,
+            assistant_open: &pieces.assistant_open,
+            assistant_close: &pieces.assistant_close,
+            max_new: params.max_new_tokens as usize,
+            grow_limit,
+        };
+
+        // Fit the turn into the context before anything is shown or computed.
+        let prepared = if is_diffusion {
+            let mut context = FixedContext(l.engine.kv_capacity().max(0) as usize);
+            Session::default().prepare(&mut context, &request(0))
+        } else {
+            let limit = if auto_ctx { grow_limit(&l.engine, &l.info) } else { 0 };
+            let mut kv = EngineKv { eng: &mut l.engine, quant: l.info.kv_quant };
+            self.session.prepare(&mut kv, &request(limit))
+        };
+        let prepared = match prepared {
+            Ok(p) => p,
+            Err(e @ TurnError::TooLong { .. }) => {
+                self.send(WorkerEvent::TurnRejected(e.to_string()));
+                return;
+            }
+            Err(e @ TurnError::Kv(_)) => {
+                self.drop_cache();
+                self.send(WorkerEvent::GenError(format!("{e}. The cache was cleared; send the message again.")));
+                return;
+            }
+        };
+        if !prepared.notices.is_empty() {
+            l.info = l.engine.info();
+            let _ = self.ev_tx.send(WorkerEvent::KvUpdated { used: l.engine.kv_used(), capacity: l.engine.kv_capacity() });
+            for notice in &prepared.notices {
+                let _ = self.ev_tx.send(WorkerEvent::Context(notice_text(notice)));
+            }
+        }
+
+        let shown_prefix = if pieces.prefilled_think { "<think>\n" } else { "" };
+        if !shown_prefix.is_empty() {
+            let _ = self.ev_tx.send(WorkerEvent::Token(shown_prefix.into()));
+        }
+        let mut decoder = StreamDecoder::default();
+        let mut gen_ids: Vec<i32> = Vec::new();
+        let cancel = &*self.cancel;
+        let tx = &self.ev_tx;
+        let result = if is_diffusion {
+            l.engine.generate_basil(
+                &prepared.prompt,
+                &params,
+                cancel,
+                |tid| {
+                    gen_ids.push(tid);
+                    let piece = decoder.push(tok, tid);
+                    if !piece.is_empty() {
+                        let _ = tx.send(WorkerEvent::Token(piece));
+                    }
+                    !cancel.load(Ordering::Relaxed)
+                },
+                |frame| {
+                    let mut preview_decoder = StreamDecoder::default();
+                    let strs: Vec<String> = frame
+                        .tokens
+                        .iter()
+                        .map(|&tid| {
+                            let s = preview_decoder.push(tok, tid);
+                            if s.is_empty() { "·".into() } else { s }
+                        })
+                        .collect();
+                    let _ = tx.send(WorkerEvent::DiffusionStep {
+                        tokens: strs,
+                        conf: frame.conf,
+                        frozen: frame.frozen,
+                        block_index: frame.block_index,
+                        step: frame.step,
+                    });
+                    !cancel.load(Ordering::Relaxed)
+                },
+            )
+        } else {
+            l.engine.generate_ar(&prepared.prompt, prepared.prefix_keep as i32, &params, cancel, |tid, _lp| {
+                gen_ids.push(tid);
+                let piece = decoder.push(tok, tid);
+                if !piece.is_empty() {
+                    let _ = tx.send(WorkerEvent::Token(piece));
+                }
+                true
+            })
+        };
+
+        let stats = match result {
+            Ok(stats) => stats,
+            Err(e) => {
+                self.drop_cache();
+                self.send(WorkerEvent::GenError(format!("Generation failed: {e}")));
+                return;
+            }
+        };
+        let tail = decoder.flush(tok);
+        if !tail.is_empty() {
+            let _ = self.ev_tx.send(WorkerEvent::Token(tail));
+        }
+        let full_text = format!("{shown_prefix}{}", tok.decode(&gen_ids));
+        let model_label = l.name.clone();
+        if !is_diffusion
+            && let Err(e) = record_reply(&mut self.session, l, &prepared, &pieces, &gen_ids)
+        {
+            self.drop_cache();
+            self.send(WorkerEvent::Context(format!("Cached context dropped ({e}); it is refilled on the next message")));
+        }
+        self.send_kv();
+        self.send(WorkerEvent::GenerationDone { full_text, stats, model_label });
+    }
+
+    /// Write the cached context to `dir`, replacing the previous snapshot. Without a
+    /// cached conversation there is nothing worth keeping and the old snapshot is removed.
+    fn save_snapshot(&mut self, chat_id: u64, dir: &Path) -> Result<()> {
+        let (kv_path, meta_path) = snapshot_paths(dir);
+        // The description goes first: a KV file without one is never loaded.
+        remove_if_present(&meta_path)?;
+        let Some(l) = &mut self.loaded else { return remove_if_present(&kv_path) };
+        let keep = self.session.kv_len();
+        let capacity = l.engine.kv_capacity().max(1) as u64;
+        let bytes = l.engine.kv_bytes() / capacity * keep as u64;
+        if l.info.is_diffusion || keep == 0 || bytes > SNAPSHOT_MAX_BYTES {
+            return remove_if_present(&kv_path);
+        }
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        // The cache may hold tokens past what the session keeps (a reply that is refilled
+        // exactly next turn); the snapshot must hold exactly what the session records.
+        let used = l.engine.kv_used().max(0) as usize;
+        if used > keep {
+            l.engine.kv_remove_range(keep as i32, used as i32)?;
+        }
+        l.engine.kv_save(&kv_path)?;
+        let meta = SnapshotMeta {
+            version: SNAPSHOT_VERSION,
+            chat_id,
+            model_path: l.path.clone(),
+            session: std::mem::take(&mut self.session),
+        };
+        let written = serde_json::to_vec(&meta).map_err(anyhow::Error::from).and_then(|json| store::write_atomic(&meta_path, &json));
+        self.session = meta.session;
+        written
+    }
+
+    /// Load the snapshot in `dir` when it belongs to this chat and model. Returns the
+    /// number of restored tokens; 0 when there is no snapshot for this chat.
+    fn restore_snapshot(&mut self, chat_id: u64, epoch: u64, dir: &Path) -> Result<usize> {
+        let (kv_path, meta_path) = snapshot_paths(dir);
+        let Some(l) = &mut self.loaded else { return Ok(0) };
+        let json = match std::fs::read(&meta_path) {
+            Ok(json) => json,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", meta_path.display())),
+        };
+        let meta: SnapshotMeta = serde_json::from_slice(&json).context("snapshot description is damaged")?;
+        if meta.version != SNAPSHOT_VERSION || meta.chat_id != chat_id || meta.model_path != l.path || l.info.is_diffusion {
+            return Ok(0);
+        }
+        if meta.session.kv_len() > l.engine.kv_capacity().max(0) as usize {
+            bail!("it holds {} tokens, more than the current context", meta.session.kv_len());
+        }
+        let used = l.engine.kv_load(&kv_path)?.max(0) as usize;
+        self.session = meta.session.restored(epoch, used);
+        if self.session.kv_len() != used {
+            // The two files disagree: keep neither.
+            l.engine.kv_clear();
+            bail!("snapshot files do not match");
+        }
+        Ok(used)
+    }
+}
+
+/// Tell the session what the engine generated, cutting reasoning out of the cache.
+fn record_reply(session: &mut Session, l: &mut Loaded, prepared: &Prepared, pieces: &ChatPieces, generated: &[i32]) -> Result<bool> {
+    let tok = &l.tokenizer;
+    let is_blank = |id: i32| {
+        let text = tok.decode_token(id);
+        !text.is_empty() && text.chars().all(char::is_whitespace)
+    };
+    let think = match (tok.token_id("<think>"), tok.token_id("</think>")) {
+        (Some(open), Some(close)) => Some(ThinkTokens { open, close, is_blank: &is_blank }),
+        _ => None,
+    };
+    let kv_used = l.engine.kv_used().max(0) as usize;
+    let mut kv = EngineKv { eng: &mut l.engine, quant: l.info.kv_quant };
+    session.record_reply(&mut kv, prepared, &pieces.assistant_open, kv_used, generated, think.as_ref())
+}
+
+fn remove_if_present(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("removing {}", path.display())),
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    //! End-to-end checks against a real model. They take minutes, so they only run on request:
+    //! `FREAKY_TEST_MODEL=/path/model.gguf cargo test --release live_ -- --ignored --nocapture`
+
+    use super::*;
+    use crate::ffi::StopReason;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    struct Rig {
+        cmd: mpsc::Sender<WorkerCmd>,
+        ev: mpsc::Receiver<WorkerEvent>,
+        cancel: Arc<AtomicBool>,
+        turns: Vec<ChatTurn>,
+        model: LocalModel,
+    }
+
+    struct Reply {
+        text: String,
+        stats: FreakyGenStats,
+        notes: Vec<String>,
+    }
+
+    enum Outcome {
+        Reply(Reply),
+        Rejected(String),
+    }
+
+    impl Rig {
+        fn start(n_ctx: i32) -> Option<Self> {
+            let path = PathBuf::from(std::env::var_os("FREAKY_TEST_MODEL")?);
+            let (cmd, cmd_rx) = mpsc::channel();
+            let (ev_tx, ev) = mpsc::channel();
+            let cancel = Arc::new(AtomicBool::new(false));
+            spawn_worker(cmd_rx, ev_tx, cancel.clone());
+            let model = LocalModel {
+                id: "test".into(),
+                display_name: "test".into(),
+                repo_id: String::new(),
+                format: ModelFormat::Gguf,
+                size_bytes: 0,
+                quant_label: String::new(),
+                arch_tag: String::new(),
+                path,
+            };
+            let rig = Self { cmd, ev, cancel, turns: Vec::new(), model };
+            rig.load(n_ctx);
+            Some(rig)
+        }
+
+        fn load(&self, n_ctx: i32) {
+            let n_threads = CpuInfo::detect().recommended_threads;
+            self.cmd.send(WorkerCmd::LoadLocal { model: self.model.clone(), n_ctx, kv_quant: 1, basil_quant: 0, n_threads }).unwrap();
+            loop {
+                match self.ev.recv_timeout(Duration::from_secs(300)).expect("model load timed out") {
+                    WorkerEvent::ModelLoaded { .. } => return,
+                    WorkerEvent::Error(e) => panic!("load failed: {e}"),
+                    _ => {}
+                }
+            }
+        }
+
+        fn next_event(&self) -> WorkerEvent {
+            self.ev.recv_timeout(Duration::from_secs(900)).expect("engine thread went quiet")
+        }
+
+        /// Send one user message and wait for the outcome; the reply joins the history.
+        fn ask(&mut self, text: &str, max_new: i32, thinking: bool, on_first_event: impl FnOnce(&Self)) -> Outcome {
+            self.turns.push(ChatTurn { role: "user".into(), content: text.into() });
+            let params = FreakyGenParams { max_new_tokens: max_new, temperature: 0.0, ..Default::default() };
+            self.cmd
+                .send(WorkerCmd::Generate { turns: self.turns.clone(), epoch: 1, enable_thinking: thinking, auto_ctx: false, params })
+                .unwrap();
+            on_first_event(self);
+            let mut notes = Vec::new();
+            loop {
+                match self.next_event() {
+                    WorkerEvent::GenerationDone { full_text, stats, .. } => {
+                        self.cancel.store(false, Ordering::SeqCst);
+                        if stats.generated_tokens > 0 {
+                            let shown = match full_text.split_once("</think>") {
+                                Some((_, answer)) => answer.trim_start().to_string(),
+                                None => full_text.clone(),
+                            };
+                            self.turns.push(ChatTurn { role: "assistant".into(), content: shown });
+                        }
+                        return Outcome::Reply(Reply { text: full_text, stats, notes });
+                    }
+                    WorkerEvent::TurnRejected(reason) => {
+                        self.turns.pop();
+                        return Outcome::Rejected(reason);
+                    }
+                    WorkerEvent::Info(s) | WorkerEvent::Context(s) => notes.push(s),
+                    WorkerEvent::GenError(e) | WorkerEvent::Fatal(e) | WorkerEvent::Error(e) => panic!("generation failed: {e}"),
+                    _ => {}
+                }
+            }
+        }
+
+        fn reply(&mut self, text: &str, max_new: i32, thinking: bool) -> Reply {
+            match self.ask(text, max_new, thinking, |_| {}) {
+                Outcome::Reply(r) => r,
+                Outcome::Rejected(reason) => panic!("turn rejected: {reason}"),
+            }
+        }
+    }
+
+    fn report(label: &str, r: &Reply) {
+        eprintln!(
+            "{label}: prompt {} tok, prefilled {}, prefill {:.0} ms, generated {}, kv {}/{}, {:?} {:?}",
+            r.stats.prompt_tokens,
+            r.stats.prefill_tokens,
+            r.stats.prefill_ms,
+            r.stats.generated_tokens,
+            r.stats.kv_used_tokens,
+            r.stats.kv_capacity_tokens,
+            r.stats.stop(),
+            r.notes
+        );
+    }
+
+    #[test]
+    #[ignore = "needs FREAKY_TEST_MODEL and minutes of CPU"]
+    fn live_long_session_reuses_the_cache() {
+        let Some(mut rig) = Rig::start(512) else { return };
+
+        let first = rig.reply("Name three colors.", 40, false);
+        report("turn 1", &first);
+        assert!(first.stats.generated_tokens > 0);
+
+        // A follow-up prefills its own message (plus a short previous answer), not the history.
+        let second = rig.reply("Name three animals.", 40, false);
+        report("turn 2", &second);
+        assert!(second.stats.prefill_tokens <= 24, "turn 2 prefilled {} tokens for a five-word message", second.stats.prefill_tokens);
+
+        // A message that cannot fit is refused and changes nothing.
+        let huge = "word ".repeat(700);
+        let Outcome::Rejected(reason) = rig.ask(&huge, 40, false, |_| {}) else { panic!("oversized message accepted") };
+        eprintln!("rejected: {reason}");
+
+        // Keep talking until the oldest turns are dropped; the turn after that must not
+        // refill what was kept.
+        let mut shifted = false;
+        for i in 0..14 {
+            let r = rig.reply(&format!("Name three things related to the number {i}."), 40, false);
+            report(&format!("turn {}", i + 3), &r);
+            assert!(r.stats.kv_used_tokens <= r.stats.kv_capacity_tokens);
+            if shifted {
+                assert!(r.stats.prefill_tokens <= 32, "after a context shift the kept history was refilled ({} tokens)", r.stats.prefill_tokens);
+                break;
+            }
+            shifted = r.notes.iter().any(|n| n.contains("dropped"));
+        }
+        assert!(shifted, "the context never filled up");
+
+        // Stopping during prefill leaves a usable session.
+        let long = "Please read this carefully. ".repeat(40);
+        let Outcome::Reply(stopped) = rig.ask(&long, 40, false, |rig| {
+            std::thread::sleep(Duration::from_millis(1500));
+            rig.cancel.store(true, Ordering::SeqCst);
+        }) else {
+            panic!("long message rejected")
+        };
+        report("stopped", &stopped);
+        assert_eq!(stopped.stats.stop(), StopReason::Stopped);
+        let after = rig.reply("Say hello.", 24, false);
+        report("after stop", &after);
+        assert!(after.stats.generated_tokens > 0);
+    }
+
+    #[test]
+    #[ignore = "needs FREAKY_TEST_MODEL and minutes of CPU"]
+    fn live_reasoning_is_cut_and_snapshot_restores() {
+        let Some(mut rig) = Rig::start(2048) else { return };
+        let dir = std::env::temp_dir().join(format!("freakychat-live-{}", std::process::id()));
+
+        let thought = rig.reply("What is 17 times 3? Answer in one full sentence, then explain the method in two sentences.", 320, true);
+        report("thinking turn", &thought);
+        assert!(thought.text.contains("</think>"), "no reasoning block in: {}", thought.text);
+
+        // The reasoning left the cache: the follow-up starts from a shorter prompt than the
+        // cache held at the end of the last turn, and prefills only the new message.
+        let follow = rig.reply("And 17 times 4? One sentence.", 120, true);
+        report("follow-up", &follow);
+        assert!(follow.stats.prompt_tokens < thought.stats.kv_used_tokens);
+        assert!(follow.stats.prefill_tokens <= 32, "the follow-up prefilled {} tokens", follow.stats.prefill_tokens);
+        eprintln!("follow-up text: {}", follow.text);
+
+        rig.cmd.send(WorkerCmd::SaveSnapshot { chat_id: 7, dir: dir.clone() }).unwrap();
+        rig.load(2048);
+        rig.cmd.send(WorkerCmd::RestoreSnapshot { chat_id: 7, epoch: 1, dir: dir.clone() }).unwrap();
+        let restored = loop {
+            match rig.next_event() {
+                WorkerEvent::Context(s) => break s,
+                WorkerEvent::Error(e) => panic!("snapshot: {e}"),
+                _ => {}
+            }
+        };
+        eprintln!("{restored}");
+        assert!(restored.starts_with("Restored"), "{restored}");
+        let resumed = rig.reply("And 17 times 5? One sentence.", 60, false);
+        report("resumed", &resumed);
+        assert!(resumed.stats.prefill_tokens <= 32, "a resumed chat refilled its history ({} tokens)", resumed.stats.prefill_tokens);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

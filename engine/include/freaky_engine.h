@@ -110,6 +110,7 @@ typedef struct FreakyGenStats {
     int32_t kv_compactions;  // Basil prompt pruning; always zero for AR
     int32_t forward_passes;
     int32_t stop_reason;     // FreakyStopReason
+    int32_t prefill_tokens;  // Prompt tokens computed this call (the rest came from the KV cache)
 } FreakyGenStats;
 
 // Callback for autoregressive token streaming. Return 0 to continue, non-zero to abort.

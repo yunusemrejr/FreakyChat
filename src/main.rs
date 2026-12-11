@@ -84,6 +84,9 @@ enum Commands {
         /// Sampling temperature (0 = greedy)
         #[arg(long, default_value_t = 0.6)]
         temp: f32,
+        /// Thread count (default: physical cores)
+        #[arg(short, long)]
+        threads: Option<i32>,
     },
 }
 
@@ -106,7 +109,8 @@ fn main() -> Result<()> {
             mode,
             loops,
             temp,
-        }) => cmd_run(&model, &prompt, max_tokens, !no_think, &quant, &mode, loops, temp),
+            threads,
+        }) => cmd_run(&model, &prompt, max_tokens, !no_think, &quant, &mode, loops, temp, threads),
     }
 }
 
@@ -267,8 +271,10 @@ fn cmd_run(
     mode: &str,
     loops: i32,
     temp: f32,
+    threads: Option<i32>,
 ) -> Result<()> {
     let cpu = CpuInfo::detect();
+    let n_threads = threads.unwrap_or(cpu.recommended_threads).clamp(1, cpu.logical_cores.max(1));
     let p = PathBuf::from(model_spec);
     let (path, format) = if p.exists() {
         let fmt = if p.is_dir() { ModelFormat::BasilDiffusion } else { ModelFormat::Gguf };
@@ -304,13 +310,13 @@ fn cmd_run(
 
     let (mut eng, tok) = match format {
         ModelFormat::Gguf => {
-            let e = Engine::load_gguf(&path, ctx, kvq, cpu.recommended_threads)?;
+            let e = Engine::load_gguf(&path, ctx, kvq, n_threads)?;
             let tj = e.export_gguf_tokenizer_json().ok_or_else(|| anyhow::anyhow!("No embedded tokenizer"))?;
             let t = FreakyTokenizer::from_gguf_json(&tj)?;
             (e, t)
         }
         ModelFormat::BasilDiffusion => {
-            let e = Engine::load_basil(&path, ctx, basil_quant, cpu.recommended_threads, |prog, stage| {
+            let e = Engine::load_basil(&path, ctx, basil_quant, n_threads, |prog, stage| {
                 eprint!("\r[{:>3.0}%] {stage}   ", prog * 100.0);
                 let _ = io::stderr().flush();
             })?;
@@ -333,7 +339,7 @@ fn cmd_run(
         info.n_logical_layers,
         info.active_context,
         if info.kv_quant == 1 { "Q8_0" } else { "F16" },
-        cpu.recommended_threads
+        n_threads
     );
 
     let turns = vec![ChatTurn {
@@ -358,10 +364,12 @@ fn cmd_run(
     }
     params.n_stop_tokens = ns as i32;
 
+    let never_cancelled = std::sync::atomic::AtomicBool::new(false);
     let stats = if info.is_diffusion {
         eng.generate_basil(
             &prompt_tokens,
             &params,
+            &never_cancelled,
             |tid| {
                 print!("{}", decoder.push(&tok, tid));
                 let _ = io::stdout().flush();
@@ -370,7 +378,7 @@ fn cmd_run(
             |_frame| true,
         )?
     } else {
-        eng.generate_ar(&prompt_tokens, 0, &params, |tid, _lp| {
+        eng.generate_ar(&prompt_tokens, 0, &params, &never_cancelled, |tid, _lp| {
             print!("{}", decoder.push(&tok, tid));
             let _ = io::stdout().flush();
             true

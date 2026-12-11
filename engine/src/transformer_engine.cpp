@@ -1204,7 +1204,8 @@ int32_t TransformerEngine::generate(
     prefill_batch_impl(prompt_tokens + keep, n_prompt - keep, keep, true, nullptr, params.cancel_flag);
     const auto t1 = std::chrono::steady_clock::now();
     st.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    st.forward_passes = kv.used - keep;
+    st.prefill_tokens = kv.used - keep;
+    st.forward_passes = st.prefill_tokens;
     if (kv.used != n_prompt || cancelled(params.cancel_flag)) {
         st.stop_reason = FREAKY_STOP_ABORTED;
         st.kv_used_tokens = kv.used;

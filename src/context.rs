@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 use crate::ffi::{CpuInfo, ModelInfo};
 use std::fs;
 
@@ -61,21 +59,21 @@ impl HostTelemetry {
     }
 }
 
-/// Harness-level Dynamic Context Governor:
-/// - Automatically picks safe initial context length & Q8_0 KV cache for Ryzen CPU + RAM budget
-/// - Strips `<think>...</think>` blocks from earlier assistant turns (`preserve_thinking=false`)
-/// - Triggers RoPE-shifted attention-sink + sliding-window KV compaction before hitting context ceiling
-/// - Monitors `/proc/meminfo` & CPU load to dynamically adjust thread count and context budget
+/// UI-side view of the context and the host's memory:
+/// - picks a safe initial context length and KV format for the RAM at hand;
+/// - strips `<think>…</think>` from earlier replies, as chat templates do;
+/// - steps the context and the thread count down when the machine runs out of memory.
+///
+/// Fitting a conversation into the context (growing it, dropping the oldest turns) is
+/// the engine thread's job: see `crate::session`.
 pub struct ContextGovernor {
     pub active_ctx: i32,
     pub max_model_ctx: i32,
     pub kv_used: i32,
     pub kv_quant_q8: bool,
-    pub sink_tokens: i32,
     pub preserve_thinking_history: bool,
     pub enable_thinking: bool,
     pub auto_adjust: bool,
-    pub compactions: u32,
     pub pruned_think_tokens: usize,
     pub pressure: PressureState,
     pub last_event: Option<GovernorEvent>,
@@ -90,11 +88,9 @@ impl ContextGovernor {
             max_model_ctx: 8192,
             kv_used: 0,
             kv_quant_q8: true,
-            sink_tokens: 64,
             preserve_thinking_history: false,
             enable_thinking: true,
             auto_adjust: true,
-            compactions: 0,
             pruned_think_tokens: 0,
             pressure: PressureState::Nominal,
             last_event: None,
@@ -128,7 +124,6 @@ impl ContextGovernor {
         self.max_model_ctx = info.max_context;
         self.kv_used = 0;
         self.kv_quant_q8 = info.kv_quant == 1;
-        self.compactions = 0;
         self.pruned_think_tokens = 0;
         self.pressure = PressureState::Nominal;
         self.last_event = Some(GovernorEvent {
@@ -192,7 +187,7 @@ impl ContextGovernor {
         let cap = self.active_ctx.max(256) as usize;
         let fill = (projected_prompt_tokens + reserve_gen) as f64 / cap as f64;
 
-        // 1. RAM guard: if available RAM dips under 4.5 GB, step down concurrency & compact aggressively
+        // RAM guard: under 4.5 GB available, halve the context and the thread count.
         if self.auto_adjust && host.avail_ram_gb > 0.1 && host.avail_ram_gb < 4.5 {
             self.pressure = PressureState::Guarded;
             let new_threads = (self.max_threads / 2).max(1).min(self.max_threads);
@@ -220,56 +215,18 @@ impl ContextGovernor {
             return ContextAction::None;
         }
 
-        // 2. High context fill (>82%): trigger attention-sink + sliding-window KV compaction
-        if self.auto_adjust && fill >= 0.82 && self.kv_used > self.sink_tokens + 128 {
-            self.pressure = PressureState::Compacting;
-            let keep_recent = ((cap * 55) / 100).max(128) as i32;
-            let saved = (self.kv_used - (self.sink_tokens + keep_recent)).max(0) as usize;
-            self.compactions += 1;
-            let ev = GovernorEvent {
-                summary: format!(
-                    "Dynamic KV compact: kept {} sink + {} recent (~{} tok freed)",
-                    self.sink_tokens, keep_recent, saved
-                ),
-                saved_tokens: saved,
-                pressure: PressureState::Compacting,
-            };
-            self.last_event = Some(ev.clone());
-            return ContextAction::CompactKv {
-                sink_tokens: self.sink_tokens,
-                keep_recent,
-                event: ev,
-            };
-        }
-
-        // 3. Moderate fill (65%..82%) or ample RAM with room to grow
-        if self.auto_adjust && fill >= 0.72 && host.avail_ram_gb >= 12.0 && self.active_ctx < self.max_model_ctx.min(16384) {
-            self.pressure = PressureState::Tight;
-            let grown = (self.active_ctx * 3 / 2).min(self.max_model_ctx.min(16384));
-            let aligned = (grown / 256) * 256;
-            if aligned > self.active_ctx {
-                let ev = GovernorEvent {
-                    summary: format!(
-                        "Dynamic ctx expand: {} -> {} tok ({:.1} GiB RAM free)",
-                        self.active_ctx, aligned, host.avail_ram_gb
-                    ),
-                    saved_tokens: 0,
-                    pressure: PressureState::Tight,
-                };
-                self.last_event = Some(ev.clone());
-                return ContextAction::ExpandCtx {
-                    new_ctx: aligned,
-                    event: ev,
-                };
-            }
-        }
-
         // Restore full physical-core threads when system is comfortable
         if self.active_threads < self.max_threads && host.avail_ram_gb >= 6.5 {
             self.active_threads = self.max_threads;
             crate::ffi::set_num_threads(self.active_threads);
         }
-        self.pressure = if fill >= 0.65 { PressureState::Tight } else { PressureState::Nominal };
+        self.pressure = if fill >= 0.9 {
+            PressureState::Compacting
+        } else if fill >= 0.65 {
+            PressureState::Tight
+        } else {
+            PressureState::Nominal
+        };
         ContextAction::None
     }
 
@@ -285,15 +242,6 @@ impl ContextGovernor {
 #[derive(Debug, Clone)]
 pub enum ContextAction {
     None,
-    CompactKv {
-        sink_tokens: i32,
-        keep_recent: i32,
-        event: GovernorEvent,
-    },
-    ExpandCtx {
-        new_ctx: i32,
-        event: GovernorEvent,
-    },
     ShrinkAndThrottle {
         new_ctx: i32,
         new_threads: i32,

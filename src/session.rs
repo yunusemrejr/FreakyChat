@@ -21,6 +21,9 @@ pub const CTX_STEP: usize = 256;
 /// A reply shorter than this is refilled exactly next turn instead of being kept from a
 /// cache that saw the removed reasoning: the refill costs about two seconds at most.
 const EXACT_REFILL_BELOW: usize = 48;
+/// A cut this short is an empty reasoning block (the no-think prefill), which the answer
+/// did not build on: it is always removed in place.
+const EMPTY_THINK_MAX: usize = 8;
 
 /// The KV cache operations the session policy needs.
 pub trait KvStore {
@@ -304,7 +307,7 @@ impl Session {
         {
             let (cut_start, cut_end) = (reply_start + a, reply_start + b);
             let cached_answer = self.kv_len.saturating_sub(cut_end);
-            if cached_answer < EXACT_REFILL_BELOW {
+            if cached_answer < EXACT_REFILL_BELOW && cut_end - cut_start > EMPTY_THINK_MAX {
                 // Short answer: drop it from the cache too and refill it exactly next turn.
                 self.kv_len = self.kv_len.min(cut_start);
             } else {
@@ -535,6 +538,15 @@ mod tests {
         let second = chat.turn(user(2, 10), &answer(2, 30, 5));
         // The first reply's opener stays cached; its answer is prefilled again.
         assert_eq!(second, 5 + CLOSE.len() + 10 + OPEN.len());
+    }
+
+    #[test]
+    fn empty_reasoning_block_is_removed_in_place_even_before_a_short_answer() {
+        let mut chat = Chat::new(4096);
+        chat.turn(user(1, 10), &answer(1, 2, 5));
+        assert_eq!(chat.kv.removals, 1);
+        let second = chat.turn(user(2, 10), &answer(2, 2, 5));
+        assert_eq!(second, 1 + CLOSE.len() + 10 + OPEN.len());
     }
 
     #[test]
