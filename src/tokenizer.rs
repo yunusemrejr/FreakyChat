@@ -3,7 +3,8 @@
 use anyhow::{Context, Result};
 use regex::Regex;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap};
 use std::fs;
 use std::path::Path;
 
@@ -31,12 +32,29 @@ impl StreamDecoder {
         let bytes = tok.decode_token_bytes(id, !self.emitted_any);
         if !bytes.is_empty() { self.emitted_any = true; }
         self.pending.extend(bytes);
-        let valid = match std::str::from_utf8(&self.pending) {
-            Ok(_) => self.pending.len(),
-            Err(e) => e.valid_up_to(),
-        };
-        let prefix = String::from_utf8(self.pending.drain(..valid).collect()).expect("valid UTF-8 prefix");
-        prefix
+        let mut out = String::new();
+        loop {
+            match std::str::from_utf8(&self.pending) {
+                Ok(text) => {
+                    out.push_str(text);
+                    self.pending.clear();
+                    return out;
+                }
+                Err(e) => {
+                    let valid = e.valid_up_to();
+                    out.push_str(&String::from_utf8_lossy(&self.pending[..valid]));
+                    if let Some(bad) = e.error_len() {
+                        // These bytes can never become valid: replace them and carry on.
+                        out.push('\u{fffd}');
+                        self.pending.drain(..valid + bad);
+                    } else {
+                        // A truncated sequence at the end: wait for its remaining bytes.
+                        self.pending.drain(..valid);
+                        return out;
+                    }
+                }
+            }
+        }
     }
 
     pub fn flush(&mut self, _tok: &FreakyTokenizer) -> String {
@@ -115,6 +133,126 @@ fn build_gpt2_byte_tables() -> ([char; 256], HashMap<char, u8>) {
         c2b.insert(ch, b);
     }
     (b2c, c2b)
+}
+
+/// Two adjacent symbols that may merge. Larger `priority` merges first; equal priorities go to the
+/// leftmost pair, the choice a left-to-right scan with a strict comparison makes.
+struct MergeCandidate {
+    priority: f64,
+    left: usize,
+    right: usize,
+    /// Combined byte length when queued: if either symbol has changed since, the length differs.
+    len: usize,
+}
+
+impl Ord for MergeCandidate {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Priorities are never NaN: `merge_symbols` only queues values above -inf.
+        self.priority
+            .partial_cmp(&other.priority)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| other.left.cmp(&self.left))
+    }
+}
+
+impl PartialOrd for MergeCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for MergeCandidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for MergeCandidate {}
+
+/// Greedy pairwise merging shared by both BPE flavours, O(n log n) in the number of symbols.
+/// The work buffers are kept between calls so a long run of short pieces does not reallocate.
+#[derive(Default)]
+struct SymbolMerger {
+    start: Vec<usize>,
+    len: Vec<usize>, // a symbol absorbed by its left neighbour has length 0
+    prev: Vec<usize>,
+    next: Vec<usize>,
+    heap: BinaryHeap<MergeCandidate>,
+    symbols: Vec<std::ops::Range<usize>>,
+}
+
+impl SymbolMerger {
+    /// `buf` holds the initial symbols back to back and `lens` their byte lengths, so every
+    /// symbol, merged or not, is a slice of `buf` and no string is built per symbol.
+    /// `priority(pair, split)` rates merging the adjacent symbols `pair[..split]` and
+    /// `pair[split..]`: the highest priority merges first, ties go to the leftmost pair, and
+    /// `None`, NaN and -inf never merge. Returns the surviving symbols as ranges of `buf`.
+    fn merge(
+        &mut self,
+        buf: &str,
+        lens: &[usize],
+        mut priority: impl FnMut(&str, usize) -> Option<f64>,
+    ) -> &[std::ops::Range<usize>] {
+        const NONE: usize = usize::MAX;
+        let Self { start, len, prev, next, heap, symbols } = self;
+        let n = lens.len();
+        symbols.clear();
+        if n < 2 {
+            if n == 1 {
+                symbols.push(0..buf.len());
+            }
+            return symbols;
+        }
+        start.clear();
+        let mut at = 0;
+        for &l in lens {
+            start.push(at);
+            at += l;
+        }
+        debug_assert_eq!(at, buf.len());
+        len.clear();
+        len.extend_from_slice(lens);
+        prev.clear();
+        prev.extend((0..n).map(|i| i.wrapping_sub(1)));
+        next.clear();
+        next.extend((1..=n).map(|i| if i < n { i } else { NONE }));
+
+        let mut candidate = |left: usize, right: usize, start: &[usize], len: &[usize]| {
+            let total = len[left] + len[right];
+            let pair = &buf[start[left]..start[left] + total];
+            let priority = priority(pair, len[left])?;
+            (priority > f64::NEG_INFINITY).then_some(MergeCandidate { priority, left, right, len: total })
+        };
+        heap.clear();
+        heap.extend((1..n).filter_map(|right| candidate(right - 1, right, start, len)));
+
+        while let Some(c) = heap.pop() {
+            // A merge only absorbs a symbol or lengthens one, so a stale entry has a dead symbol
+            // or a different combined length.
+            if len[c.left] == 0 || len[c.right] == 0 || len[c.left] + len[c.right] != c.len {
+                continue;
+            }
+            len[c.left] = c.len;
+            len[c.right] = 0;
+            next[c.left] = next[c.right];
+            if next[c.right] != NONE {
+                prev[next[c.right]] = c.left;
+            }
+            if prev[c.left] != NONE {
+                heap.extend(candidate(prev[c.left], c.left, start, len));
+            }
+            if next[c.left] != NONE {
+                heap.extend(candidate(c.left, next[c.left], start, len));
+            }
+        }
+
+        let mut i = 0; // symbol 0 has no left neighbour, so it is always the head
+        while i != NONE {
+            symbols.push(start[i]..start[i] + len[i]);
+            i = next[i];
+        }
+        symbols
+    }
 }
 
 #[derive(Deserialize)]
@@ -441,53 +579,34 @@ impl FreakyTokenizer {
         }
 
         // Start with UTF-8 character symbols (falling back to <0xXX> bytes if unseen)
-        let mut syms: Vec<String> = Vec::with_capacity(norm.len());
+        let mut buf = String::with_capacity(norm.len());
+        let mut lens = Vec::with_capacity(norm.len());
+        let mut utf8 = [0u8; 4];
         for ch in norm.chars() {
-            let s = ch.to_string();
-            if self.token_to_id.contains_key(&s) {
-                syms.push(s);
+            let sym: &str = ch.encode_utf8(&mut utf8);
+            if self.token_to_id.contains_key(sym) {
+                buf.push_str(sym);
+                lens.push(sym.len());
             } else {
-                let mut buf = [0u8; 4];
-                for &b in ch.encode_utf8(&mut buf).as_bytes() {
-                    syms.push(format!("<0x{:02X}>", b));
+                for &b in sym.as_bytes() {
+                    buf.push_str(&format!("<0x{b:02X}>"));
+                    lens.push(6);
                 }
             }
         }
 
-        // Greedy SentencePiece BPE merge using highest score
-        loop {
-            if syms.len() < 2 {
-                break;
-            }
-            let mut best_score = f32::NEG_INFINITY;
-            let mut best_idx: Option<usize> = None;
-            let mut best_merged = String::new();
+        // Greedy SentencePiece BPE merge using highest score, leftmost first on ties
+        let mut merger = SymbolMerger::default();
+        let symbols = merger.merge(&buf, &lens, |pair, _| {
+            let tid = *self.token_to_id.get(pair)?;
+            let score = self.scores.get(tid as usize).copied().unwrap_or(-(tid as f32));
+            Some(f64::from(score))
+        });
 
-            for i in 0..syms.len() - 1 {
-                let mut cand = String::with_capacity(syms[i].len() + syms[i + 1].len());
-                cand.push_str(&syms[i]);
-                cand.push_str(&syms[i + 1]);
-                if let Some(&tid) = self.token_to_id.get(&cand) {
-                    let sc = self.scores.get(tid as usize).copied().unwrap_or(-(tid as f32));
-                    if sc > best_score {
-                        best_score = sc;
-                        best_idx = Some(i);
-                        best_merged = cand;
-                    }
-                }
-            }
-
-            if let Some(i) = best_idx {
-                syms[i] = best_merged;
-                syms.remove(i + 1);
-            } else {
-                break;
-            }
-        }
-
-        let mut ids = Vec::with_capacity(syms.len());
-        for s in syms {
-            if let Some(&id) = self.token_to_id.get(&s) {
+        let mut ids = Vec::with_capacity(symbols.len());
+        for range in symbols {
+            let s = &buf[range.clone()];
+            if let Some(&id) = self.token_to_id.get(s) {
                 ids.push(id);
             } else {
                 for &b in s.as_bytes() {
@@ -554,6 +673,18 @@ impl FreakyTokenizer {
     fn encode_byte_bpe(&self, text: &str) -> Vec<i32> {
         let mut out = Vec::new();
         let mut remaining = text;
+        let mut buf = String::new();
+        let mut lens = Vec::new();
+        let mut merger = SymbolMerger::default();
+        // The lowest merge rank wins; the key strings are reused so a lookup does not allocate.
+        let mut key = (String::new(), String::new());
+        let mut rank_priority = |pair: &str, split: usize| {
+            key.0.clear();
+            key.0.push_str(&pair[..split]);
+            key.1.clear();
+            key.1.push_str(&pair[split..]);
+            self.merge_ranks.get(&key).map(|&rank| -(rank as f64))
+        };
         while !remaining.is_empty() {
             let Some(m) = self.split_re.find(remaining) else { break };
             let mut end = m.end();
@@ -567,36 +698,16 @@ impl FreakyTokenizer {
             }
             let piece = &remaining[m.start()..end];
             remaining = &remaining[end..];
-            let mut syms: Vec<String> = piece
-                .as_bytes()
-                .iter()
-                .map(|&b| self.byte_to_char[b as usize].to_string())
-                .collect();
-
-            loop {
-                if syms.len() < 2 {
-                    break;
-                }
-                let mut best_rank = usize::MAX;
-                let mut best_idx = None;
-                for i in 0..syms.len() - 1 {
-                    if let Some(&r) = self.merge_ranks.get(&(syms[i].clone(), syms[i + 1].clone()))
-                        && r < best_rank
-                    {
-                        best_rank = r;
-                        best_idx = Some(i);
-                    }
-                }
-                if let Some(i) = best_idx {
-                    let next = syms.remove(i + 1);
-                    syms[i].push_str(&next);
-                } else {
-                    break;
-                }
+            buf.clear();
+            lens.clear();
+            for &b in piece.as_bytes() {
+                let ch = self.byte_to_char[b as usize];
+                buf.push(ch);
+                lens.push(ch.len_utf8());
             }
 
-            for s in syms {
-                if let Some(&id) = self.token_to_id.get(&s) {
+            for range in merger.merge(&buf, &lens, &mut rank_priority) {
+                if let Some(&id) = self.token_to_id.get(&buf[range.clone()]) {
                     out.push(id);
                 }
             }
@@ -910,4 +1021,462 @@ mod tests {
         assert_eq!(tok.decode(&[0]), " hi");
     }
 
+    #[test]
+    fn stream_decoder_replaces_invalid_bytes_and_keeps_streaming() {
+        let tok = byte_tokenizer("");
+        let feed = |bytes: &[u8]| {
+            let mut decoder = StreamDecoder::default();
+            let steps: Vec<String> = bytes.iter().map(|&b| decoder.push(&tok, b as i32)).collect();
+            (steps, decoder.flush(&tok))
+        };
+        // A byte that can never start a sequence is replaced at once and later text still flows.
+        let (steps, tail) = feed(b"a\xffb");
+        assert_eq!(steps, ["a", "\u{fffd}", "b"]);
+        assert_eq!(tail, "");
+        // A lead byte followed by ASCII is invalid as soon as the ASCII arrives; the ASCII is kept.
+        let (steps, tail) = feed(b"\xe4a");
+        assert_eq!(steps, ["", "\u{fffd}a"]);
+        assert_eq!(tail, "");
+        // Several invalid bytes inside one token's output are each replaced.
+        let mut decoder = StreamDecoder::default();
+        let mut text = decoder.push(&tok, 0xc0);
+        text.push_str(&decoder.push(&tok, 0xc1));
+        text.push_str(&decoder.push(&tok, b'z' as i32));
+        assert_eq!(text, "\u{fffd}\u{fffd}z");
+        // A truncated but still valid prefix keeps waiting and completes normally.
+        let (steps, tail) = feed("你x".as_bytes());
+        assert_eq!(steps, ["", "", "你", "x"]);
+        assert_eq!(tail, "");
+    }
+
+    // ---- BPE merge equivalence: the heap implementation against the original loops -----------
+
+    /// The `encode_sentencepiece` BPE path as it was before the heap rewrite.
+    fn reference_sentencepiece(tok: &FreakyTokenizer, text: &str, prepend_space: bool) -> Vec<i32> {
+        let mut norm = String::with_capacity(text.len() + 4);
+        if prepend_space && !text.starts_with('\n') && !text.starts_with(' ') {
+            norm.push('\u{2581}');
+        }
+        for ch in text.chars() {
+            if ch == ' ' {
+                norm.push('\u{2581}');
+            } else {
+                norm.push(ch);
+            }
+        }
+        let mut syms: Vec<String> = Vec::with_capacity(norm.len());
+        for ch in norm.chars() {
+            let s = ch.to_string();
+            if tok.token_to_id.contains_key(&s) {
+                syms.push(s);
+            } else {
+                let mut buf = [0u8; 4];
+                for &b in ch.encode_utf8(&mut buf).as_bytes() {
+                    syms.push(format!("<0x{:02X}>", b));
+                }
+            }
+        }
+        loop {
+            if syms.len() < 2 {
+                break;
+            }
+            let mut best_score = f32::NEG_INFINITY;
+            let mut best_idx: Option<usize> = None;
+            let mut best_merged = String::new();
+            for i in 0..syms.len() - 1 {
+                let mut cand = String::with_capacity(syms[i].len() + syms[i + 1].len());
+                cand.push_str(&syms[i]);
+                cand.push_str(&syms[i + 1]);
+                if let Some(&tid) = tok.token_to_id.get(&cand) {
+                    let sc = tok.scores.get(tid as usize).copied().unwrap_or(-(tid as f32));
+                    if sc > best_score {
+                        best_score = sc;
+                        best_idx = Some(i);
+                        best_merged = cand;
+                    }
+                }
+            }
+            if let Some(i) = best_idx {
+                syms[i] = best_merged;
+                syms.remove(i + 1);
+            } else {
+                break;
+            }
+        }
+        let mut ids = Vec::with_capacity(syms.len());
+        for s in syms {
+            if let Some(&id) = tok.token_to_id.get(&s) {
+                ids.push(id);
+            } else {
+                for &b in s.as_bytes() {
+                    let hex = format!("<0x{:02X}>", b);
+                    if let Some(&bid) = tok.token_to_id.get(&hex) {
+                        ids.push(bid);
+                    }
+                }
+            }
+        }
+        ids
+    }
+
+    /// `encode_byte_bpe` as it was before the heap rewrite.
+    fn reference_byte_bpe(tok: &FreakyTokenizer, text: &str) -> Vec<i32> {
+        let mut out = Vec::new();
+        let mut remaining = text;
+        while !remaining.is_empty() {
+            let Some(m) = tok.split_re.find(remaining) else { break };
+            let mut end = m.end();
+            let matched = m.as_str();
+            if matched.chars().all(char::is_whitespace) && end < remaining.len()
+                && !matched.contains(['\r', '\n']) && matched.chars().count() > 1
+            {
+                end -= matched.chars().last().unwrap().len_utf8();
+            }
+            let piece = &remaining[m.start()..end];
+            remaining = &remaining[end..];
+            let mut syms: Vec<String> = piece
+                .as_bytes()
+                .iter()
+                .map(|&b| tok.byte_to_char[b as usize].to_string())
+                .collect();
+            loop {
+                if syms.len() < 2 {
+                    break;
+                }
+                let mut best_rank = usize::MAX;
+                let mut best_idx = None;
+                for i in 0..syms.len() - 1 {
+                    if let Some(&r) = tok.merge_ranks.get(&(syms[i].clone(), syms[i + 1].clone()))
+                        && r < best_rank
+                    {
+                        best_rank = r;
+                        best_idx = Some(i);
+                    }
+                }
+                if let Some(i) = best_idx {
+                    let next = syms.remove(i + 1);
+                    syms[i].push_str(&next);
+                } else {
+                    break;
+                }
+            }
+            for s in syms {
+                if let Some(&id) = tok.token_to_id.get(&s) {
+                    out.push(id);
+                }
+            }
+        }
+        out
+    }
+
+    /// Small fixed-seed generator so the "random" cases are the same on every run.
+    struct XorShift(u64);
+
+    impl XorShift {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    /// Edge cases first, then a few hundred strings made of repetitive atoms so that equal
+    /// priorities, overlapping pairs and unseen characters all come up often.
+    fn merge_samples() -> Vec<String> {
+        let mut samples: Vec<String> = [
+            "",
+            "a",
+            "é",
+            "🚀",
+            "the quick brown fox jumps over the lazy dog. The dog sleeps; the fox runs away!",
+            "fn main() { let x = vec![1, 2, 3]; println!(\"{x:?}\"); }",
+            "Türkçe: ığüşöçİ çalışıyorum, 你好世界, 🚀😀 mixed ünïcödé",
+            "unseen: Ω ǅ ß ∑ 🜁🜂 and 𝔘𝔫𝔦𝔠𝔬𝔡𝔢",
+            "x  \n\n   \t\t y\r\n\r\n  z \n",
+        ]
+        .map(String::from)
+        .to_vec();
+        samples.push("a".repeat(500));
+        samples.push("ab".repeat(250));
+        samples.push("a b ".repeat(120));
+        samples.push(" ".repeat(300));
+        samples.push("\n".repeat(60));
+        samples.push(format!("{}{}", "=".repeat(200), "-".repeat(200)));
+        let atoms = [
+            "a", "b", "ab", "aa", "aaa", "e", "the ", "th", " ", "  ", "\n", "\t", "ğ", "ü", "你", "好",
+            "🚀", "Ω", "ǅ", "0", "1", ".", ",", "▁", "<", "0x41>",
+        ];
+        let mut rng = XorShift(0x9e37_79b9_7f4a_7c15);
+        for _ in 0..400 {
+            let n = rng.below(60);
+            samples.push((0..n).map(|_| atoms[rng.below(atoms.len())]).collect());
+        }
+        samples
+    }
+
+    /// SentencePiece-style vocabularies built from substrings of the samples. Characters outside
+    /// the vocabulary (Ω, ǅ, emoji, ...) must go through the `<0xXX>` byte fallback.
+    fn sentencepiece_fixtures(samples: &[String]) -> Vec<(&'static str, FreakyTokenizer)> {
+        let singles: Vec<String> = "abcdefghijklmnopqrstuvwxyz0123456789.,;:!?(){}[]<>=\"'-_/\\\n\t\r\u{2581}ğüşöçıİé你好世界\u{fffd}"
+            .chars()
+            .map(String::from)
+            .collect();
+        let mut rng = XorShift(0x2545_f491_4f6c_dd1d);
+        let mut multi: Vec<String> = ["aa", "aaa", "aaaa", "aaaaaaaa", "\u{2581}\u{2581}", "ab", "ba", "\u{2581}a", "\u{2581}the"]
+            .map(String::from)
+            .to_vec();
+        for _ in 0..700 {
+            let text: Vec<char> = samples[rng.below(samples.len())].replace(' ', "\u{2581}").chars().collect();
+            if text.len() < 2 {
+                continue;
+            }
+            let from = rng.below(text.len() - 1);
+            let len = 2 + rng.below(7);
+            multi.push(text[from..(from + len).min(text.len())].iter().collect());
+        }
+        multi.sort();
+        multi.dedup();
+        multi.retain(|t| t.chars().count() >= 2);
+
+        let build = |bytes: &dyn Fn(u32) -> bool, score: &mut dyn FnMut(usize) -> Option<f32>| {
+            let mut tokens = singles.clone();
+            tokens.extend((0..=255u32).filter(|&b| bytes(b)).map(|b| format!("<0x{b:02X}>")));
+            tokens.extend(multi.iter().cloned());
+            let mut scores = Vec::new();
+            for id in 0..tokens.len() {
+                match score(id) {
+                    Some(s) => scores.push(s),
+                    None => break,
+                }
+            }
+            let json = serde_json::json!({"model":"llama", "bos_token_id":0, "eos_token_id":0, "pad_token_id":0,
+                "add_bos_token":false, "add_space_prefix":true, "chat_template":"",
+                "tokens":tokens, "scores":scores, "token_types":[], "merges":[]});
+            FreakyTokenizer::from_gguf_json(&json.to_string()).unwrap()
+        };
+        let mut rng = XorShift(0x1234_5678_9abc_def1);
+        let mut rng2 = XorShift(0x0fed_cba9_8765_4321);
+        let mut tied = build(&|_| true, &mut |_| Some(-((1 + rng.below(3)) as f32)));
+        let distinct = build(&|_| true, &mut |id| Some(-(id as f32) - rng2.below(1000) as f32 / 1024.0));
+        // No scores at all: every token falls back to -id.
+        let unscored = build(&|_| true, &mut |_| None);
+        // Only some bytes have `<0xXX>` tokens, so some fallback symbols have no id; scores cover
+        // just the first half of the vocabulary and tie heavily.
+        let n_half = singles.len() + 100;
+        let sparse = build(&|b| b % 3 != 0, &mut |id| (id < n_half).then_some(-((id % 4) as f32)));
+        // Non-finite and signed-zero scores, which the original comparison never selects or ties.
+        for (i, s) in tied.scores.iter_mut().enumerate() {
+            match i % 11 {
+                3 => *s = f32::NEG_INFINITY,
+                5 => *s = f32::NAN,
+                7 => *s = 0.0,
+                8 => *s = -0.0,
+                _ => {}
+            }
+        }
+        vec![("tied", tied), ("distinct", distinct), ("unscored", unscored), ("sparse", sparse)]
+    }
+
+    /// Byte-level BPE vocabularies trained on the samples with a small deterministic trainer.
+    /// `drop_every` leaves every n-th merged token out of the vocabulary (0 keeps all of them).
+    fn byte_bpe_fixture(samples: &[String], n_merges: usize, drop_every: usize) -> FreakyTokenizer {
+        let (b2c, _) = build_gpt2_byte_tables();
+        let re = FreakyTokenizer::pretok_regex();
+        let mut words: Vec<Vec<String>> = Vec::new();
+        for text in samples {
+            for m in re.find_iter(text) {
+                words.push(m.as_str().bytes().map(|b| b2c[b as usize].to_string()).collect());
+            }
+        }
+        let mut tokens: Vec<String> = b2c.iter().map(char::to_string).collect();
+        let mut merges = Vec::new();
+        for _ in 0..n_merges {
+            let mut counts: HashMap<(String, String), usize> = HashMap::new();
+            for w in &words {
+                for pair in w.windows(2) {
+                    *counts.entry((pair[0].clone(), pair[1].clone())).or_default() += 1;
+                }
+            }
+            let Some(((a, b), _)) = counts.into_iter().max_by(|x, y| x.1.cmp(&y.1).then_with(|| y.0.cmp(&x.0))) else { break };
+            for w in &mut words {
+                let mut i = 0;
+                while i + 1 < w.len() {
+                    if w[i] == a && w[i + 1] == b {
+                        let next = w.remove(i + 1);
+                        w[i].push_str(&next);
+                    }
+                    i += 1;
+                }
+            }
+            merges.push(format!("{a} {b}"));
+            if (drop_every == 0 || merges.len() % drop_every != 0) && !tokens.contains(&format!("{a}{b}")) {
+                tokens.push(format!("{a}{b}"));
+            }
+        }
+        let json = serde_json::json!({"model":"gpt2", "bos_token_id":0, "eos_token_id":0, "pad_token_id":0,
+            "add_bos_token":false, "add_space_prefix":false, "chat_template":"",
+            "tokens":tokens, "scores":[], "token_types":[], "merges":merges});
+        let tok = FreakyTokenizer::from_gguf_json(&json.to_string()).unwrap();
+        assert_eq!(tok.kind, TokenizerKind::ByteLevelBpe);
+        tok
+    }
+
+    #[test]
+    fn sentencepiece_merge_matches_reference() {
+        let samples = merge_samples();
+        let mut compared = 0;
+        for (name, tok) in sentencepiece_fixtures(&samples) {
+            assert_eq!(tok.kind, TokenizerKind::SentencePiece);
+            let mut merged_something = false;
+            for text in &samples {
+                for prepend_space in [false, true] {
+                    let ids = tok.encode_sentencepiece(text, prepend_space);
+                    assert_eq!(ids, reference_sentencepiece(&tok, text, prepend_space), "{name}: {text:?}");
+                    merged_something |= ids.len() < text.chars().count();
+                    compared += 1;
+                }
+            }
+            assert!(merged_something, "{name}: the vocabulary never merged anything");
+        }
+        println!("sentencepiece: {compared} encodings identical to the reference");
+    }
+
+    #[test]
+    fn byte_level_bpe_merge_matches_reference() {
+        let samples = merge_samples();
+        let mut compared = 0;
+        for (name, tok) in [
+            ("all merged tokens", byte_bpe_fixture(&samples, 400, 0)),
+            ("some merged tokens missing", byte_bpe_fixture(&samples[..120], 250, 4)),
+        ] {
+            let mut merged_something = false;
+            for text in &samples {
+                let ids = tok.encode_byte_bpe(text);
+                assert_eq!(ids, reference_byte_bpe(&tok, text), "{name}: {text:?}");
+                merged_something |= ids.len() < text.len();
+                compared += 1;
+            }
+            assert!(merged_something, "{name}: the vocabulary never merged anything");
+        }
+        println!("byte-level bpe: {compared} encodings identical to the reference");
+    }
+
+    /// English prose and code taken from this repository, as one text of at least `bytes` bytes.
+    fn repo_text(bytes: usize) -> String {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = Vec::new();
+        for dir in ["src", "engine/src", "engine/include", "docs", "."] {
+            let Ok(entries) = fs::read_dir(root.join(dir)) else { continue };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+                if path.is_file() && ["rs", "cpp", "h", "md"].contains(&ext) {
+                    files.push(path);
+                }
+            }
+        }
+        files.sort();
+        let mut text = String::new();
+        while text.len() < bytes {
+            let before = text.len();
+            for path in &files {
+                text.push_str(&fs::read_to_string(path).unwrap_or_default());
+            }
+            assert!(text.len() > before, "no repository text found");
+        }
+        let mut end = bytes;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+        text
+    }
+
+    fn timed<T>(f: impl FnOnce() -> T) -> (T, f64) {
+        let started = std::time::Instant::now();
+        let value = f();
+        (value, started.elapsed().as_secs_f64() * 1000.0)
+    }
+
+    /// Lowercase letters only, so the pre-tokenizer yields one huge piece: the worst case for the merge.
+    fn unbroken_letters(len: usize) -> String {
+        let mut rng = XorShift(0x5851_f42d_4c95_7f2d);
+        (0..len).map(|_| (b'a' + rng.below(26) as u8) as char).collect()
+    }
+
+    /// Needs the downloaded Nanbeige GGUF. Run: `cargo test --release -- --ignored --nocapture real_`
+    #[test]
+    #[ignore = "needs the Nanbeige GGUF under the models directory"]
+    fn real_nanbeige_sentencepiece_matches_reference_and_reports_speed() {
+        let gguf = crate::hf::models_root_dir().join("Nanbeige__Nanbeige4.3-3B-GGUF/Nanbeige4.3-3B-Q4_K_M.gguf");
+        if !gguf.is_file() {
+            println!("skipped: {} not found", gguf.display());
+            return;
+        }
+        let engine = crate::ffi::Engine::load_gguf(&gguf, 256, 1, 2).unwrap();
+        let json = engine.export_gguf_tokenizer_json().expect("embedded tokenizer");
+        drop(engine);
+        let tok = FreakyTokenizer::from_gguf_json(&json).unwrap();
+        assert_eq!(tok.kind, TokenizerKind::SentencePiece);
+        let text_200k = repo_text(200_000);
+        for slice in repo_slices(&text_200k) {
+            for prepend_space in [false, true] {
+                assert_eq!(tok.encode_sentencepiece(slice, prepend_space), reference_sentencepiece(&tok, slice, prepend_space), "{slice:?}");
+            }
+        }
+        // The original is quadratic, so it is only timed on the smaller texts.
+        for bytes in [5_000, 20_000] {
+            let text = &text_200k[..bytes];
+            let (new, new_ms) = timed(|| tok.encode_sentencepiece(text, true));
+            let (old, old_ms) = timed(|| reference_sentencepiece(&tok, text, true));
+            assert_eq!(new, old);
+            println!("nanbeige sentencepiece {:>6} bytes -> {:>6} tokens: new {new_ms:8.2} ms, old {old_ms:10.1} ms", text.len(), new.len());
+        }
+        let (new, new_ms) = timed(|| tok.encode_sentencepiece(&text_200k, true));
+        println!("nanbeige sentencepiece {:>6} bytes -> {:>6} tokens: new {new_ms:8.2} ms", text_200k.len(), new.len());
+    }
+
+    /// Needs the downloaded Basil tokenizer. Run: `cargo test --release -- --ignored --nocapture real_`
+    #[test]
+    #[ignore = "needs the Basil tokenizer.json under the models directory"]
+    fn real_basil_byte_level_bpe_matches_reference_and_reports_speed() {
+        let basil = crate::hf::models_root_dir().join("Rhine-AI__basil-1b/tokenizer/tokenizer.json");
+        if !basil.is_file() {
+            println!("skipped: {} not found", basil.display());
+            return;
+        }
+        let tok = FreakyTokenizer::from_hf_tokenizer_json(&basil).unwrap();
+        assert_eq!(tok.kind, TokenizerKind::ByteLevelBpe);
+        let text_200k = repo_text(200_000);
+        for slice in repo_slices(&text_200k) {
+            assert_eq!(tok.encode_byte_bpe(slice), reference_byte_bpe(&tok, slice), "{slice:?}");
+        }
+        let text_20k = repo_text(20_000);
+        let letters = unbroken_letters(10_000);
+        for (label, text) in [("20 KB text", &text_20k), ("200 KB text", &text_200k), ("10 KB one piece", &letters)] {
+            let (new, new_ms) = timed(|| tok.encode_byte_bpe(text));
+            let (old, old_ms) = timed(|| reference_byte_bpe(&tok, text));
+            assert_eq!(new, old);
+            println!("basil byte-level bpe {label:>16} -> {:>6} tokens: new {new_ms:8.2} ms, old {old_ms:10.1} ms", new.len());
+        }
+    }
+
+    /// 300 reproducible slices of up to 300 bytes taken from `text`.
+    fn repo_slices(text: &str) -> Vec<&str> {
+        let mut rng = XorShift(0xdead_beef_cafe_f00d);
+        (0..300)
+            .map(|_| {
+                let mut from = rng.below(text.len() - 400);
+                while !text.is_char_boundary(from) { from += 1; }
+                let mut to = from + 1 + rng.below(300);
+                while !text.is_char_boundary(to) { to += 1; }
+                &text[from..to]
+            })
+            .collect()
+    }
 }
