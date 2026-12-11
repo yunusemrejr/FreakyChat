@@ -97,13 +97,33 @@ cargo build --release
 | `/mode <fast \| balanced \| stepwise>` | Set Basil-1B diffusion block-commit mode |
 | `/loops <1..4>` | Tune Basil-1B core loop depth (`4` = default quality, `2` = turbo) |
 | `/quant <q4 \| q8 \| bf16>` | Choose Basil-1B weight mode (reload model to apply) |
-| `/threads <n>` | Override Zen 3 CPU worker threads |
+| `/threads <n>` | Set engine threads while generation is idle |
 | `/temp <0.0..2.0>` | Set sampling temperature (`0` = greedy, default `0.6`) |
+| `/max <64..4096>` | Set the maximum new tokens per reply (default `512`) |
+| `/save <name>` | Save the current chat under a name |
+| `/load <name>` | Open a saved chat while generation is idle |
+| `/sessions` | List saved chats with turn counts, models, and save times |
+| `/resume` | Open the last autosaved chat |
+| `/regen` | Replace the last assistant reply while generation is idle |
 | `/bench` | Run live C++20 SIMD kernel self-test & GFLOP/s benchmark |
 | `/theme` | Cycle themes (`prism-ink`, `native-term`, `daylight`) |
 | `/clear` or `Ctrl+L` | Reset conversation & KV cache |
+| `Enter` | Submit the prompt or command |
+| `Alt+Enter` or `Ctrl+J` | Insert a line break |
+| `Left` / `Right` | Move the prompt cursor |
+| `Backspace` / `Delete` | Delete before / at the cursor |
+| `Ctrl+A` / `Ctrl+E` | Move to the start / end of the line |
+| `Ctrl+U` / `Ctrl+K` | Delete to the start / end of the line |
+| `Ctrl+W` | Delete the word to the left |
+| `Up` / `Down` | Recall submitted input when the prompt is one line |
+| `Ctrl+Up` / `Ctrl+Down` | Scroll the chat by one line |
+| `Home` / `End` | Move to the start / end of the line, or jump to the top / bottom of the chat when the prompt is empty |
+| `Page Up` / `Page Down` | Scroll the chat by eight lines |
 | `Esc` | Stop active generation |
-| `Ctrl+C` | Stop active generation, or exit when idle |
+| `Ctrl+C` | Stop generation; press again while stopping to quit, or press once when idle |
+
+Paste inserts text without submitting it. Each reply autosaves the chat as `last`.
+Start with `freakychat --resume` (or `-r`) to open `last` and load its saved model if available.
 
 ## Architecture
 

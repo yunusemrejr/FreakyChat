@@ -161,7 +161,7 @@ impl Session {
     pub fn prepare(&mut self, kv: &mut dyn KvStore, req: &TurnRequest) -> Result<Prepared, TurnError> {
         let appendable = self.live
             && self.epoch == req.epoch
-            && req.turn_count == self.synced_turns + 1
+            && self.synced_turns.checked_add(1) == Some(req.turn_count)
             && self.head == req.head;
 
         let mut turns: Vec<Turn> = if appendable {

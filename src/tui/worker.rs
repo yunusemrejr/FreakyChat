@@ -57,13 +57,18 @@ pub enum WorkerCmd {
     },
     ClearKv,
     /// Write the cached context of chat `chat_id` into `dir` so a resume need not refill it.
+    /// `stamp` is the save time of the chat file written with it: a snapshot is only
+    /// restored next to exactly that revision of the chat.
     SaveSnapshot {
         chat_id: u64,
+        stamp: u64,
         dir: PathBuf,
     },
-    /// Restore the snapshot in `dir` if it belongs to chat `chat_id` and the loaded model.
+    /// Restore the snapshot in `dir` if it belongs to this revision of chat `chat_id` and
+    /// to the loaded model.
     RestoreSnapshot {
         chat_id: u64,
+        stamp: u64,
         epoch: u64,
         dir: PathBuf,
     },
@@ -100,7 +105,6 @@ pub enum WorkerEvent {
     ModelLoaded {
         info: ModelInfo,
         display_name: String,
-        path: PathBuf,
     },
     LoadProgress(f32, String),
     Token(String),
@@ -172,6 +176,7 @@ impl KvStore for FixedContext {
 struct SnapshotMeta {
     version: u32,
     chat_id: u64,
+    stamp: u64,
     model_path: PathBuf,
     session: Session,
 }
@@ -199,7 +204,7 @@ pub fn spawn_worker(
     cmd_rx: Receiver<WorkerCmd>,
     ev_tx: Sender<WorkerEvent>,
     cancel_flag: Arc<AtomicBool>,
-) -> thread::JoinHandle<()> {
+) -> std::io::Result<thread::JoinHandle<()>> {
     thread::Builder::new()
         .name(WORKER_THREAD.into())
         .spawn(move || {
@@ -214,7 +219,6 @@ pub fn spawn_worker(
                 }
             }
         })
-        .expect("the engine thread could not be started")
 }
 
 fn panic_text(payload: &(dyn std::any::Any + Send)) -> &str {
@@ -301,12 +305,12 @@ impl Worker {
                     Err(e) => self.send(WorkerEvent::Error(format!("Context resize failed: {e}"))),
                 }
             }
-            WorkerCmd::SaveSnapshot { chat_id, dir } => {
-                if let Err(e) = self.save_snapshot(chat_id, &dir) {
+            WorkerCmd::SaveSnapshot { chat_id, stamp, dir } => {
+                if let Err(e) = self.save_snapshot(chat_id, stamp, &dir) {
                     self.send(WorkerEvent::Error(format!("Cached context not saved: {e:#}")));
                 }
             }
-            WorkerCmd::RestoreSnapshot { chat_id, epoch, dir } => match self.restore_snapshot(chat_id, epoch, &dir) {
+            WorkerCmd::RestoreSnapshot { chat_id, stamp, epoch, dir } => match self.restore_snapshot(chat_id, stamp, epoch, &dir) {
                 Ok(0) => {}
                 Ok(tokens) => {
                     self.send_kv();
@@ -446,7 +450,6 @@ impl Worker {
                 self.send(WorkerEvent::ModelLoaded {
                     info: info.clone(),
                     display_name: model.display_name.clone(),
-                    path: model.path.clone(),
                 });
                 self.loaded = Some(Loaded { engine, tokenizer, info, name: model.display_name, path: model.path });
             }
@@ -468,7 +471,7 @@ impl Worker {
             Ok((0, _)) => self.send(WorkerEvent::Context("Nothing to drop: the context holds one exchange or less".into())),
             Ok((turns, tokens)) => {
                 self.send_kv();
-                self.send(WorkerEvent::Context(notice_text(&Notice::Evicted { turns, tokens })));
+                self.send(WorkerEvent::Info(notice_text(&Notice::Evicted { turns, tokens })));
             }
             Err(e) => {
                 self.drop_cache();
@@ -533,7 +536,12 @@ impl Worker {
             l.info = l.engine.info();
             let _ = self.ev_tx.send(WorkerEvent::KvUpdated { used: l.engine.kv_used(), capacity: l.engine.kv_capacity() });
             for notice in &prepared.notices {
-                let _ = self.ev_tx.send(WorkerEvent::Context(notice_text(notice)));
+                // Dropped turns change what the model remembers: that belongs in the chat.
+                let text = notice_text(notice);
+                let _ = self.ev_tx.send(match notice {
+                    Notice::Evicted { .. } => WorkerEvent::Info(text),
+                    Notice::Grew { .. } => WorkerEvent::Context(text),
+                });
             }
         }
 
@@ -615,7 +623,7 @@ impl Worker {
 
     /// Write the cached context to `dir`, replacing the previous snapshot. Without a
     /// cached conversation there is nothing worth keeping and the old snapshot is removed.
-    fn save_snapshot(&mut self, chat_id: u64, dir: &Path) -> Result<()> {
+    fn save_snapshot(&mut self, chat_id: u64, stamp: u64, dir: &Path) -> Result<()> {
         let (kv_path, meta_path) = snapshot_paths(dir);
         // The description goes first: a KV file without one is never loaded.
         remove_if_present(&meta_path)?;
@@ -626,7 +634,6 @@ impl Worker {
         if l.info.is_diffusion || keep == 0 || bytes > SNAPSHOT_MAX_BYTES {
             return remove_if_present(&kv_path);
         }
-        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         // The cache may hold tokens past what the session keeps (a reply that is refilled
         // exactly next turn); the snapshot must hold exactly what the session records.
         let used = l.engine.kv_used().max(0) as usize;
@@ -634,9 +641,13 @@ impl Worker {
             l.engine.kv_remove_range(keep as i32, used as i32)?;
         }
         l.engine.kv_save(&kv_path)?;
+        // The cache is derived from a private conversation.
+        std::fs::set_permissions(&kv_path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .with_context(|| format!("restricting {}", kv_path.display()))?;
         let meta = SnapshotMeta {
             version: SNAPSHOT_VERSION,
             chat_id,
+            stamp,
             model_path: l.path.clone(),
             session: std::mem::take(&mut self.session),
         };
@@ -647,7 +658,7 @@ impl Worker {
 
     /// Load the snapshot in `dir` when it belongs to this chat and model. Returns the
     /// number of restored tokens; 0 when there is no snapshot for this chat.
-    fn restore_snapshot(&mut self, chat_id: u64, epoch: u64, dir: &Path) -> Result<usize> {
+    fn restore_snapshot(&mut self, chat_id: u64, stamp: u64, epoch: u64, dir: &Path) -> Result<usize> {
         let (kv_path, meta_path) = snapshot_paths(dir);
         let Some(l) = &mut self.loaded else { return Ok(0) };
         let json = match std::fs::read(&meta_path) {
@@ -656,7 +667,12 @@ impl Worker {
             Err(e) => return Err(e).with_context(|| format!("reading {}", meta_path.display())),
         };
         let meta: SnapshotMeta = serde_json::from_slice(&json).context("snapshot description is damaged")?;
-        if meta.version != SNAPSHOT_VERSION || meta.chat_id != chat_id || meta.model_path != l.path || l.info.is_diffusion {
+        if meta.version != SNAPSHOT_VERSION
+            || meta.chat_id != chat_id
+            || meta.stamp != stamp
+            || meta.model_path != l.path
+            || l.info.is_diffusion
+        {
             return Ok(0);
         }
         if meta.session.kv_len() > l.engine.kv_capacity().max(0) as usize {
@@ -732,7 +748,7 @@ mod live_tests {
             let (cmd, cmd_rx) = mpsc::channel();
             let (ev_tx, ev) = mpsc::channel();
             let cancel = Arc::new(AtomicBool::new(false));
-            spawn_worker(cmd_rx, ev_tx, cancel.clone());
+            spawn_worker(cmd_rx, ev_tx, cancel.clone()).expect("engine thread");
             let model = LocalModel {
                 id: "test".into(),
                 display_name: "test".into(),
@@ -886,9 +902,9 @@ mod live_tests {
         assert!(follow.stats.prefill_tokens <= 32, "the follow-up prefilled {} tokens", follow.stats.prefill_tokens);
         eprintln!("follow-up text: {}", follow.text);
 
-        rig.cmd.send(WorkerCmd::SaveSnapshot { chat_id: 7, dir: dir.clone() }).unwrap();
+        rig.cmd.send(WorkerCmd::SaveSnapshot { chat_id: 7, stamp: 42, dir: dir.clone() }).unwrap();
         rig.load(2048);
-        rig.cmd.send(WorkerCmd::RestoreSnapshot { chat_id: 7, epoch: 1, dir: dir.clone() }).unwrap();
+        rig.cmd.send(WorkerCmd::RestoreSnapshot { chat_id: 7, stamp: 42, epoch: 1, dir: dir.clone() }).unwrap();
         let restored = loop {
             match rig.next_event() {
                 WorkerEvent::Context(s) => break s,

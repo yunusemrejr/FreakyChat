@@ -4,24 +4,34 @@ use crate::hf::{
     CatalogEntry, DownloadProgress, HfInspectResult, LocalModel, ModelFormat, curated_catalog,
     scan_local_models,
 };
+use crate::store::{self, SavedChat, SavedMessage};
 use crate::tokenizer::ChatTurn;
 use crate::tui::anim::AnimClock;
+use crate::tui::input::InputLine;
 use crate::tui::theme::ThemeMode;
 use crate::tui::ui::render_app;
 use crate::tui::worker::{WorkerCmd, WorkerEvent, spawn_worker};
 use anyhow::Result;
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers, EnableMouseCapture, DisableMouseCapture};
+use crossterm::cursor::Show;
+use crossterm::event::{
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyCode, KeyEventKind, KeyModifiers,
+};
 use crossterm::execute;
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::style::Color;
 use std::io;
-use std::path::PathBuf;
+use std::panic;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
+
+const ENGINE_STOPPED: &str = "The engine thread stopped. Restart FreakyChat.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MessageRole {
@@ -51,14 +61,23 @@ pub struct AppState {
     pub theme_mode: ThemeMode,
     pub clock: AnimClock,
     pub governor: ContextGovernor,
-    /// Changes whenever the conversation is edited other than by appending turns.
-    pub conv_epoch: u64,
     pub loaded_model: Option<ModelInfo>,
     pub loaded_display: String,
     pub local_models: Vec<LocalModel>,
     pub catalog: Vec<CatalogEntry>,
     pub messages: Vec<ChatMessage>,
-    pub input: String,
+    pub input: InputLine,
+    chat_id: u64,
+    /// Changes whenever the conversation is edited other than by appending turns.
+    conv_epoch: u64,
+    sessions_dir: PathBuf,
+    loaded_path: Option<PathBuf>,
+    pending_load_path: Option<PathBuf>,
+    max_new_tokens: i32,
+    autosave_error: bool,
+    worker_stopped: bool,
+    pub help_scroll: u16,
+    pub help_max_scroll: std::cell::Cell<u16>,
     pub scroll_offset: usize,
     pub last_max_scroll: std::cell::Cell<usize>,
     pub discard_generation: bool,
@@ -94,13 +113,22 @@ impl AppState {
             theme_mode: ThemeMode::PrismDark,
             clock: AnimClock::new(),
             governor,
-            conv_epoch: 1,
             loaded_model: None,
             loaded_display: String::new(),
             local_models: scan_local_models(),
             catalog: curated_catalog(),
             messages: Vec::new(),
-            input: String::new(),
+            input: InputLine::default(),
+            chat_id: store::new_chat_id(),
+            conv_epoch: 1,
+            sessions_dir: store::sessions_dir(),
+            loaded_path: None,
+            pending_load_path: None,
+            max_new_tokens: 512,
+            autosave_error: false,
+            worker_stopped: false,
+            help_scroll: 0,
+            help_max_scroll: std::cell::Cell::new(0),
             scroll_offset: 0,
             last_max_scroll: std::cell::Cell::new(0),
             discard_generation: false,
@@ -153,46 +181,87 @@ impl AppState {
     }
 }
 
-pub fn run_tui(initial_model: Option<String>, demo_scene: Option<String>) -> Result<()> {
-    let cpu = CpuInfo::detect();
-    let mut app = AppState::new(cpu.clone());
+pub fn run_tui(initial_model: Option<String>, demo_scene: Option<String>, resume: bool) -> Result<()> {
+    let ui_thread = thread::current().id();
+    let previous = Arc::new(panic::take_hook());
+    let chained = Arc::clone(&previous);
+    panic::set_hook(Box::new(move |info| {
+        let current = thread::current();
+        if current.name() == Some("freaky-worker") {
+            return;
+        }
+        if current.id() == ui_thread {
+            if let Err(err) = restore_terminal() {
+                eprintln!("Could not restore terminal: {err}");
+            }
+        }
+        chained(info);
+    }));
+    let result = panic::catch_unwind(|| run_tui_inner(initial_model, demo_scene, resume));
+    drop(panic::take_hook());
+    match Arc::try_unwrap(previous) {
+        Ok(hook) => panic::set_hook(hook),
+        Err(hook) => panic::set_hook(Box::new(move |info| hook(info))),
+    }
+    match result {
+        Ok(result) => result,
+        Err(payload) => panic::resume_unwind(payload),
+    }
+}
 
+fn restore_terminal() -> io::Result<()> {
+    let raw = disable_raw_mode();
+    let screen = execute!(io::stdout(), DisableBracketedPaste, DisableMouseCapture, LeaveAlternateScreen, Show);
+    raw.and(screen)
+}
+
+fn run_tui_inner(initial_model: Option<String>, demo_scene: Option<String>, resume: bool) -> Result<()> {
+    let mut app = AppState::new(CpuInfo::detect());
     let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
     let (ev_tx, ev_rx) = mpsc::channel::<WorkerEvent>();
     let cancel_flag = Arc::new(AtomicBool::new(false));
-    let worker = spawn_worker(cmd_rx, ev_tx, cancel_flag.clone());
-
-    // Optional built-in demo scene for visual inspection / screenshot testing
-    if let Some(scene) = demo_scene.as_deref() {
-        apply_demo_scene(&mut app, scene);
-    } else if let Some(spec) = initial_model {
-        trigger_initial_model_load(&mut app, &cmd_tx, &spec);
-    } else if let Some(first) = app.local_models.first().cloned() {
-        let is_basil = first.format == ModelFormat::BasilDiffusion;
-        let is_nb = first.display_name.to_lowercase().contains("nanbeige");
-        let (ctx, kvq) = ContextGovernor::recommend_initial_ctx(&app.cpu, is_basil, is_nb);
-        let _ = cmd_tx.send(WorkerCmd::LoadLocal {
-            model: first,
-            n_ctx: ctx,
-            kv_quant: kvq,
-            basil_quant: app.basil_quant,
-            n_threads: app.governor.active_threads,
-        });
-    }
-
+    let worker = spawn_worker(cmd_rx, ev_tx, cancel_flag.clone())?;
     enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
-    terminal.clear()?;
 
-    let mut dirty = true;
     let loop_res: Result<()> = (|| {
+        let mut stdout = io::stdout();
+        execute!(stdout, EnterAlternateScreen, EnableMouseCapture, EnableBracketedPaste)?;
+        let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
+        terminal.clear()?;
+
+        if let Some(scene) = demo_scene.as_deref() {
+            apply_demo_scene(&mut app, scene);
+        } else {
+            if resume {
+                load_chat(&mut app, store::LAST, &cmd_tx);
+            }
+            if !app.is_loading {
+                if let Some(spec) = initial_model {
+                    trigger_initial_model_load(&mut app, &cmd_tx, &spec);
+                } else if let Some(first) = app.local_models.first().cloned() {
+                    request_model_load(&mut app, first, &cmd_tx);
+                }
+            }
+        }
+
+        let mut dirty = true;
         while !app.should_quit {
+            // Once finished, all final events are already in the queue.
+            let finished = worker.is_finished();
             while let Ok(ev) = ev_rx.try_recv() {
                 handle_worker_event(&mut app, ev);
                 dirty = true;
+            }
+            if finished && !app.worker_stopped {
+                mark_worker_stopped(&mut app);
+                dirty = true;
+            }
+            while !app.should_quit && event::poll(Duration::ZERO)? {
+                handle_terminal_event(&mut app, event::read()?, &cmd_tx, &cancel_flag);
+                dirty = true;
+            }
+            if app.should_quit {
+                break;
             }
             let animated = app.is_generating || app.is_loading || app.active_download.is_some() || app.clock.banner_flash_ticks > 0;
             if dirty || animated {
@@ -201,75 +270,148 @@ pub fn run_tui(initial_model: Option<String>, demo_scene: Option<String>) -> Res
                 dirty = false;
             }
             let timeout = Duration::from_millis(if animated { 33 } else { 150 });
-            if event::poll(timeout)? {
-                match event::read()? {
-                    Event::Key(key) if key.kind == KeyEventKind::Press || key.kind == KeyEventKind::Repeat =>
-                        handle_key(&mut app, key.code, key.modifiers, &cmd_tx, &cancel_flag),
-                    Event::Mouse(mouse) => match mouse.kind {
-                        event::MouseEventKind::ScrollUp => scroll_up(&mut app, 3),
-                        event::MouseEventKind::ScrollDown => scroll_down(&mut app, 3),
-                        _ => {}
-                    },
-                    _ => {}
-                }
-                dirty = true;
-            }
+            event::poll(timeout)?;
         }
         Ok(())
     })();
 
+    let restored = restore_terminal();
     cancel_flag.store(true, Ordering::SeqCst);
+    if demo_scene.is_none() && !app.worker_stopped && app.messages.iter().any(|m| m.role != MessageRole::System) {
+        // Keep the conversation and its cached context for `--resume`.
+        match save_chat(&app, store::LAST) {
+            Ok(stamp) => {
+                let _ = cmd_tx.send(WorkerCmd::SaveSnapshot { chat_id: app.chat_id, stamp, dir: app.sessions_dir.clone() });
+            }
+            Err(err) => eprintln!("Could not save the chat: {err:#}"),
+        }
+    }
+    // A disconnected receiver is already shut down.
     let _ = cmd_tx.send(WorkerCmd::Shutdown);
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), DisableMouseCapture, LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
-    let _ = worker.join();
-    loop_res
+    finish_worker(worker);
+    if let Err(err) = &restored
+        && loop_res.is_err()
+    {
+        eprintln!("Could not restore terminal: {err}");
+    }
+    loop_res.and(restored.map_err(Into::into))
+}
+
+fn finish_worker(worker: thread::JoinHandle<()>) {
+    let start = Instant::now();
+    let mut announced = false;
+    while !worker.is_finished() {
+        let elapsed = start.elapsed();
+        if elapsed >= Duration::from_secs(10) {
+            return;
+        }
+        if !announced && elapsed >= Duration::from_millis(300) {
+            eprintln!("Finishing…");
+            announced = true;
+        }
+        thread::sleep(Duration::from_millis(25).min(Duration::from_secs(10) - elapsed));
+    }
+    if worker.join().is_err() {
+        eprintln!("{ENGINE_STOPPED}");
+    }
+}
+
+fn handle_terminal_event(app: &mut AppState, ev: Event, cmd_tx: &Sender<WorkerCmd>, cancel_flag: &AtomicBool) {
+    match ev {
+        Event::Key(key) if key.kind == KeyEventKind::Press || key.kind == KeyEventKind::Repeat =>
+            handle_key(app, key.code, key.modifiers, cmd_tx, cancel_flag),
+        Event::Paste(text) if app.modal == ModalMode::None => app.input.insert_str(&text),
+        Event::Mouse(mouse) => match mouse.kind {
+            event::MouseEventKind::ScrollUp if app.modal == ModalMode::Help => scroll_help(app, false, 3),
+            event::MouseEventKind::ScrollDown if app.modal == ModalMode::Help => scroll_help(app, true, 3),
+            event::MouseEventKind::ScrollUp => scroll_up(app, 3),
+            event::MouseEventKind::ScrollDown => scroll_down(app, 3),
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
+fn mark_worker_stopped(app: &mut AppState) {
+    if !app.worker_stopped {
+        app.worker_stopped = true;
+        app.is_generating = false;
+        app.is_loading = false;
+        app.discard_generation = false;
+        app.pending_load_path = None;
+        app.active_download = None;
+        app.status_toast = Some(ENGINE_STOPPED.into());
+        app.push_system(ENGINE_STOPPED);
+    }
+}
+
+fn send_worker(app: &mut AppState, cmd_tx: &Sender<WorkerCmd>, cmd: WorkerCmd) -> bool {
+    if app.worker_stopped || cmd_tx.send(cmd).is_err() {
+        mark_worker_stopped(app);
+        false
+    } else {
+        true
+    }
+}
+
+fn request_model_load(app: &mut AppState, mut model: LocalModel, cmd_tx: &Sender<WorkerCmd>) {
+    if app.is_loading {
+        app.status_toast = Some("Wait for the model to load".into());
+        return;
+    }
+    let path = match std::path::absolute(&model.path) {
+        Ok(path) => path,
+        Err(err) => {
+            app.push_system(format!("Could not resolve model path: {err}"));
+            return;
+        }
+    };
+    model.path = path.clone();
+    let is_basil = model.format == ModelFormat::BasilDiffusion;
+    let is_nb = model.display_name.to_ascii_lowercase().contains("nanbeige");
+    let (n_ctx, kv_quant) = ContextGovernor::recommend_initial_ctx(&app.cpu, is_basil, is_nb);
+    let cmd = WorkerCmd::LoadLocal {
+        model, n_ctx, kv_quant, basil_quant: app.basil_quant, n_threads: app.governor.active_threads,
+    };
+    if send_worker(app, cmd_tx, cmd) {
+        app.pending_load_path = Some(path);
+        app.is_loading = true;
+    }
+}
+
+fn model_at_path(app: &AppState, path: &Path, name: &str, is_dir: bool) -> LocalModel {
+    if let Some(model) = app.local_models.iter().find(|m| m.path == path) {
+        return model.clone();
+    }
+    let spec = path.to_string_lossy().into_owned();
+    LocalModel {
+        id: spec.clone(),
+        display_name: name.into(),
+        repo_id: spec,
+        format: if is_dir { ModelFormat::BasilDiffusion } else { ModelFormat::Gguf },
+        path: path.to_owned(),
+        size_bytes: 0,
+        quant_label: if is_dir { "FCQ-Q4_0".into() } else { "GGUF".into() },
+        arch_tag: "local".into(),
+    }
 }
 
 fn trigger_initial_model_load(app: &mut AppState, cmd_tx: &Sender<WorkerCmd>, spec: &str) {
-    let p = PathBuf::from(spec);
-    if p.exists() {
-        let is_dir = p.is_dir();
-        let lm = LocalModel {
-            id: spec.to_string(),
-            display_name: p.file_name().unwrap_or_default().to_string_lossy().to_string(),
-            repo_id: spec.to_string(),
-            format: if is_dir { ModelFormat::BasilDiffusion } else { ModelFormat::Gguf },
-            path: p,
-            size_bytes: 0,
-            quant_label: if is_dir { "FCQ-Q4_0".into() } else { "GGUF".into() },
-            arch_tag: "local".into(),
-        };
-        let is_nb = lm.display_name.to_lowercase().contains("nanbeige");
-        let (ctx, kvq) = ContextGovernor::recommend_initial_ctx(&app.cpu, is_dir, is_nb);
-        let _ = cmd_tx.send(WorkerCmd::LoadLocal {
-            model: lm,
-            n_ctx: ctx,
-            kv_quant: kvq,
-            basil_quant: app.basil_quant,
-            n_threads: app.governor.active_threads,
-        });
+    let path = Path::new(spec);
+    if let Ok(meta) = path.metadata() {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        request_model_load(app, model_at_path(app, path, &name, meta.is_dir()), cmd_tx);
         return;
     }
 
     let norm = |s: &str| s.to_lowercase().replace(['-', '_', ' ', '/'], "");
     let needle = norm(spec);
     if let Some(found) = app.local_models.iter().find(|m| {
-        norm(&m.id).contains(&needle)
+        !needle.is_empty() && (norm(&m.id).contains(&needle)
             || norm(&m.display_name).contains(&needle)
-            || norm(&m.repo_id).contains(&needle)
+            || norm(&m.repo_id).contains(&needle))
     }).cloned() {
-        let is_basil = found.format == ModelFormat::BasilDiffusion;
-        let is_nb = found.display_name.to_lowercase().contains("nanbeige");
-        let (ctx, kvq) = ContextGovernor::recommend_initial_ctx(&app.cpu, is_basil, is_nb);
-        let _ = cmd_tx.send(WorkerCmd::LoadLocal {
-            model: found,
-            n_ctx: ctx,
-            kv_quant: kvq,
-            basil_quant: app.basil_quant,
-            n_threads: app.governor.active_threads,
-        });
+        request_model_load(app, found, cmd_tx);
     } else {
         app.status_toast = Some(format!("Model '{spec}' not installed locally — run /pull {spec}"));
     }
@@ -282,7 +424,10 @@ fn handle_worker_event(app: &mut AppState, ev: WorkerEvent) {
         WorkerEvent::ModelUnloaded => {
             app.loaded_model = None;
             app.loaded_display.clear();
+            app.loaded_path = None;
+            app.pending_load_path = None;
             app.is_loading = false;
+            app.active_download = None;
         }
         WorkerEvent::Status(s) => {
             if s.starts_with("Loading ") { app.is_loading = true; }
@@ -298,7 +443,7 @@ fn handle_worker_event(app: &mut AppState, ev: WorkerEvent) {
                 speed_mb_s: 0.0,
             });
         }
-        WorkerEvent::ModelLoaded { info, display_name, .. } => {
+        WorkerEvent::ModelLoaded { info, display_name } => {
             app.is_loading = false;
             app.active_download = None;
             app.governor.bind_model(&info);
@@ -310,6 +455,20 @@ fn handle_worker_event(app: &mut AppState, ev: WorkerEvent) {
                 info.n_logical_layers,
                 info.weights_bytes as f64 / 1e9
             ));
+            app.loaded_path = app.pending_load_path.take();
+            let accent = assistant_accent(Some(&info), &display_name);
+            let mut changed = false;
+            for message in &mut app.messages {
+                if message.role == MessageRole::Assistant && message.model_label == display_name
+                    && message.accent_hint != Some(accent)
+                {
+                    message.accent_hint = Some(accent);
+                    changed = true;
+                }
+            }
+            if changed {
+                app.render_cache.clear();
+            }
             app.loaded_display = display_name;
             app.loaded_model = Some(info);
             app.modal = ModalMode::None;
@@ -346,21 +505,18 @@ fn handle_worker_event(app: &mut AppState, ev: WorkerEvent) {
             app.governor.kv_used = stats.kv_used_tokens;
             app.governor.commit_resize(stats.kv_capacity_tokens);
 
-            let accent = app.loaded_model.as_ref().map(|m| {
-                if m.is_diffusion {
-                    Color::Rgb(74, 222, 128)
-                } else if m.arch_name == "nanbeige" {
-                    Color::Rgb(251, 191, 36)
-                } else {
-                    Color::Rgb(56, 189, 248)
-                }
-            });
+            if stats.generated_tokens <= 0 {
+                app.status_toast = Some("Stopped before the first token".into());
+                return;
+            }
+            let accent = assistant_accent(app.loaded_model.as_ref(), &model_label);
 
             let meta = format!(
-                "{} tok · {:.1} tok/s · prefill {:.0}ms{}",
+                "{} tok · {:.1} tok/s · prefill {} tok in {:.1}s{}",
                 stats.generated_tokens,
                 stats.tokens_per_sec,
-                stats.prefill_ms,
+                stats.prefill_tokens,
+                stats.prefill_ms / 1000.0,
                 match stats.stop() {
                     StopReason::Finished => "",
                     StopReason::MaxTokens => " · reply limit reached",
@@ -373,8 +529,16 @@ fn handle_worker_event(app: &mut AppState, ev: WorkerEvent) {
                 model_label,
                 content: full_text,
                 meta_line: Some(meta),
-                accent_hint: accent,
+                accent_hint: Some(accent),
             });
+            match save_chat(app, store::LAST) {
+                Ok(_) => app.autosave_error = false,
+                Err(err) if !app.autosave_error => {
+                    app.autosave_error = true;
+                    app.push_system(format!("Could not autosave chat: {err:#}"));
+                }
+                Err(_) => {} // The error is already visible; retry without adding another message.
+            }
         }
         WorkerEvent::KvUpdated { used, capacity } => {
             app.governor.kv_used = used;
@@ -407,16 +571,20 @@ fn handle_worker_event(app: &mut AppState, ev: WorkerEvent) {
         WorkerEvent::TurnRejected(reason) => {
             app.is_generating = false;
             // Nothing was sent to the model: hand the message back for editing.
-            if matches!(app.messages.last(), Some(m) if m.role == MessageRole::User)
-                && let Some(m) = app.messages.pop()
+            if let Some(i) = app.messages.iter().rposition(|m| m.role != MessageRole::System)
+                && app.messages[i].role == MessageRole::User
             {
-                app.input = m.content;
+                let message = app.messages.remove(i);
+                app.render_cache.truncate(i);
+                if app.input.is_empty() {
+                    app.input.set(message.content);
+                }
             }
             app.status_toast = Some(reason.clone());
             app.push_system(reason);
         }
         WorkerEvent::Context(summary) => {
-            app.governor.last_event = Some(GovernorEvent { summary, saved_tokens: 0, pressure: app.governor.pressure });
+            app.governor.last_event = Some(GovernorEvent { summary, pressure: app.governor.pressure });
             app.clock.trigger_flash();
         }
         WorkerEvent::Fatal(e) => {
@@ -429,7 +597,6 @@ fn handle_worker_event(app: &mut AppState, ev: WorkerEvent) {
             app.push_system(e);
         }
         WorkerEvent::Error(e) => {
-            app.is_loading = false;
             app.active_download = None;
             app.status_toast = Some(e.clone());
             app.push_system(e);
@@ -442,14 +609,13 @@ fn handle_key(
     code: KeyCode,
     mods: KeyModifiers,
     cmd_tx: &Sender<WorkerCmd>,
-    cancel_flag: &Arc<AtomicBool>,
+    cancel_flag: &AtomicBool,
 ) {
     // Global shortcuts
     if mods.contains(KeyModifiers::CONTROL) {
         match code {
             KeyCode::Char('c') => {
-                if app.is_generating {
-                    cancel_flag.store(true, Ordering::SeqCst);
+                if app.is_generating && !cancel_flag.swap(true, Ordering::SeqCst) {
                     app.status_toast = Some("Stopping generation…".into());
                 } else {
                     app.should_quit = true;
@@ -473,8 +639,9 @@ fn handle_key(
             KeyCode::Char('l') => {
                 if app.is_generating { cancel_flag.store(true, Ordering::SeqCst); app.discard_generation = true; }
                 reset_chat(app);
-                let _ = cmd_tx.send(WorkerCmd::ClearKv);
-                app.status_toast = Some("Cleared conversation & KV cache".into());
+                if send_worker(app, cmd_tx, WorkerCmd::ClearKv) {
+                    app.status_toast = Some("Cleared conversation & KV cache".into());
+                }
                 return;
             }
             _ => {}
@@ -493,6 +660,10 @@ fn handle_key(
             KeyCode::Esc => {
                 app.modal = ModalMode::None;
             }
+            KeyCode::Up | KeyCode::Char('k') if app.modal == ModalMode::Help => scroll_help(app, false, 1),
+            KeyCode::Down | KeyCode::Char('j') if app.modal == ModalMode::Help => scroll_help(app, true, 1),
+            KeyCode::PageUp if app.modal == ModalMode::Help => scroll_help(app, false, 8),
+            KeyCode::PageDown if app.modal == ModalMode::Help => scroll_help(app, true, 8),
             KeyCode::Up | KeyCode::Char('k') if app.modal == ModalMode::Models => {
                 if app.modal_selected > 0 {
                     app.modal_selected -= 1;
@@ -507,19 +678,15 @@ fn handle_key(
             KeyCode::Enter if app.modal == ModalMode::Models => {
                 let n_local = app.local_models.len();
                 if app.modal_selected < n_local {
+                    if app.is_loading {
+                        app.status_toast = Some("Wait for the model to load".into());
+                        app.modal = ModalMode::None;
+                        return;
+                    }
                     if app.is_generating { cancel_flag.store(true, Ordering::SeqCst); app.discard_generation = true; }
                     reset_chat(app);
-                    let lm = app.local_models[app.modal_selected].clone();
-                    let is_basil = lm.format == ModelFormat::BasilDiffusion;
-                    let is_nb = lm.display_name.to_lowercase().contains("nanbeige");
-                    let (ctx, kvq) = ContextGovernor::recommend_initial_ctx(&app.cpu, is_basil, is_nb);
-                    let _ = cmd_tx.send(WorkerCmd::LoadLocal {
-                        model: lm,
-                        n_ctx: ctx,
-                        kv_quant: kvq,
-                        basil_quant: app.basil_quant,
-                        n_threads: app.governor.active_threads,
-                    });
+                    let model = app.local_models[app.modal_selected].clone();
+                    request_model_load(app, model, cmd_tx);
                     app.modal = ModalMode::None;
                 } else {
                     let ci = app.modal_selected - n_local;
@@ -550,18 +717,36 @@ fn handle_key(
         }
         KeyCode::Up if mods.contains(KeyModifiers::CONTROL) => scroll_up(app, 1),
         KeyCode::Down if mods.contains(KeyModifiers::CONTROL) => scroll_down(app, 1),
-        KeyCode::Home => { app.scroll_offset = 0; app.auto_scroll = false; }
-        KeyCode::End => { app.scroll_offset = app.last_max_scroll.get(); app.auto_scroll = true; }
-        KeyCode::Backspace => {
-            app.input.pop();
-        }
+        KeyCode::Up if !app.input.text().contains('\n') => app.input.history_prev(),
+        KeyCode::Down if !app.input.text().contains('\n') => app.input.history_next(),
+        KeyCode::Home if app.input.is_empty() => { app.scroll_offset = 0; app.auto_scroll = false; }
+        KeyCode::End if app.input.is_empty() => { app.scroll_offset = app.last_max_scroll.get(); app.auto_scroll = true; }
+        KeyCode::Home => app.input.home(),
+        KeyCode::End => app.input.end(),
+        KeyCode::Left => app.input.left(),
+        KeyCode::Right => app.input.right(),
+        KeyCode::Backspace => app.input.backspace(),
+        KeyCode::Delete => app.input.delete(),
+        KeyCode::Char('a') if mods.contains(KeyModifiers::CONTROL) => app.input.home(),
+        KeyCode::Char('e') if mods.contains(KeyModifiers::CONTROL) => app.input.end(),
+        KeyCode::Char('u') if mods.contains(KeyModifiers::CONTROL) => app.input.delete_to_start(),
+        KeyCode::Char('k') if mods.contains(KeyModifiers::CONTROL) => app.input.delete_to_end(),
+        KeyCode::Char('w') if mods.contains(KeyModifiers::CONTROL) => app.input.delete_word_left(),
+        KeyCode::Char('j') if mods.contains(KeyModifiers::CONTROL) => app.input.insert_char('\n'),
+        KeyCode::Enter if mods.contains(KeyModifiers::ALT) => app.input.insert_char('\n'),
         KeyCode::Enter => {
-            let line = app.input.trim().to_string();
-            if app.is_generating && !line.starts_with('/') {
-                app.status_toast = Some("Generating… press Esc to stop first".into());
-                return;
+            if !app.input.text().trim_start().starts_with('/') {
+                if app.is_generating {
+                    app.status_toast = Some("Generating… press Esc to stop first".into());
+                    return;
+                }
+                if app.is_loading {
+                    app.status_toast = Some("Wait for the model to load".into());
+                    return;
+                }
             }
-            app.input.clear();
+            let input = app.input.take();
+            let line = input.trim();
             if line.is_empty() {
                 return;
             }
@@ -570,21 +755,26 @@ fn handle_key(
                     cancel_flag.store(true, Ordering::SeqCst);
                     app.discard_generation = true;
                 }
-                handle_slash_command(app, &line, cmd_tx);
-            } else {
-                cancel_flag.store(false, Ordering::SeqCst);
-                submit_user_message(app, line, cmd_tx);
+                handle_slash_command(app, line, cmd_tx, cancel_flag);
+            } else if generation_ready(app) {
+                submit_user_message(app, input, cmd_tx, cancel_flag);
             }
         }
-        KeyCode::Char(c) if !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
-            app.input.push(c);
+        KeyCode::Char(c) if !c.is_control() && !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+            app.input.insert_char(c);
         }
         _ => {}
     }
 }
 
 fn reset_chat(app: &mut AppState) {
-    app.messages.clear();
+    replace_chat(app, store::new_chat_id(), Vec::new());
+}
+
+fn replace_chat(app: &mut AppState, chat_id: u64, messages: Vec<ChatMessage>) {
+    app.chat_id = chat_id;
+    app.conv_epoch += 1;
+    app.messages = messages;
     app.render_cache.clear();
     app.streaming_text.clear();
     app.live_diff_tokens.clear();
@@ -593,7 +783,6 @@ fn reset_chat(app: &mut AppState) {
     app.live_diffusion_block = 0;
     app.live_diffusion_step = 0;
     app.governor.pruned_think_tokens = 0;
-    app.conv_epoch += 1;
     app.scroll_offset = 0;
     app.last_max_scroll.set(0);
     app.auto_scroll = true;
@@ -612,14 +801,155 @@ fn scroll_down(app: &mut AppState, amount: usize) {
     app.auto_scroll = app.scroll_offset >= max;
 }
 
-fn handle_slash_command(app: &mut AppState, cmd_line: &str, cmd_tx: &Sender<WorkerCmd>) {
+fn scroll_help(app: &mut AppState, down: bool, amount: u16) {
+    let max = app.help_max_scroll.get();
+    let current = app.help_scroll.min(max);
+    app.help_scroll = if down { current.saturating_add(amount).min(max) } else { current.saturating_sub(amount) };
+}
+
+fn assistant_accent(model: Option<&ModelInfo>, label: &str) -> Color {
+    let (basil, nanbeige) = match model {
+        Some(info) => (info.is_diffusion, info.arch_name == "nanbeige"),
+        None => {
+            let label = label.to_ascii_lowercase();
+            (label.contains("basil"), label.contains("nanbeige"))
+        }
+    };
+    if basil { Color::Rgb(74, 222, 128) }
+    else if nanbeige { Color::Rgb(251, 191, 36) }
+    else { Color::Rgb(56, 189, 248) }
+}
+
+/// Save the conversation under `name`; returns the save time recorded in the file.
+fn save_chat(app: &AppState, name: &str) -> Result<u64> {
+    store::validate_name(name)?;
+    let messages = app.messages.iter().map(|m| SavedMessage {
+        role: match m.role {
+            MessageRole::User => "user",
+            MessageRole::Assistant => "assistant",
+            MessageRole::System => "system",
+        }.into(),
+        label: m.model_label.clone(),
+        content: m.content.clone(),
+        meta: m.meta_line.clone(),
+    }).collect();
+    let chat = SavedChat::new(
+        app.chat_id, app.loaded_path.clone().unwrap_or_default(), app.loaded_display.clone(), messages,
+    );
+    store::save_in(&app.sessions_dir, name, &chat)?;
+    Ok(chat.saved_at_unix)
+}
+
+fn load_chat(app: &mut AppState, name: &str, cmd_tx: &Sender<WorkerCmd>) {
+    if app.is_generating || app.is_loading {
+        app.status_toast = Some("Wait for the engine before loading a chat".into());
+        return;
+    }
+    let saved = match store::load_in(&app.sessions_dir, name) {
+        Ok(chat) => chat,
+        Err(err) => {
+            app.push_system(format!("Could not load chat: {err:#}"));
+            return;
+        }
+    };
+    let model_matches = app.loaded_path.as_ref() == Some(&saved.model_path);
+    let stamp = saved.saved_at_unix;
+    let mut messages = Vec::with_capacity(saved.messages.len());
+    for m in saved.messages {
+        let role = match m.role.as_str() {
+            "user" => MessageRole::User,
+            "assistant" => MessageRole::Assistant,
+            "system" => MessageRole::System,
+            _ => {
+                app.push_system("Could not load chat: invalid message role");
+                return;
+            }
+        };
+        let accent_hint = (role == MessageRole::Assistant).then(|| {
+            let info = app.loaded_model.as_ref().filter(|_| model_matches && m.label == saved.model_name);
+            assistant_accent(info, &m.label)
+        });
+        messages.push(ChatMessage { role, model_label: m.label, content: m.content, meta_line: m.meta, accent_hint });
+    }
+    replace_chat(app, saved.chat_id, messages);
+    if !send_worker(app, cmd_tx, WorkerCmd::ClearKv) {
+        return;
+    }
+    app.status_toast = Some(format!("Loaded chat '{name}'"));
+    if !model_matches && !saved.model_path.as_os_str().is_empty() {
+        match saved.model_path.metadata() {
+            Ok(meta) if meta.is_file() || meta.is_dir() => {
+                let model = model_at_path(app, &saved.model_path, &saved.model_name, meta.is_dir());
+                request_model_load(app, model, cmd_tx);
+            }
+            _ if app.loaded_model.is_some() => app.push_system("Saved model is unavailable. Keeping the current model."),
+            _ => app.push_system("Saved model is unavailable."),
+        }
+    }
+    if name == store::LAST {
+        // Queued behind the model load: the cached context saved at exit comes back
+        // if it belongs to this revision of the chat.
+        let restore = WorkerCmd::RestoreSnapshot { chat_id: app.chat_id, stamp, epoch: app.conv_epoch, dir: app.sessions_dir.clone() };
+        send_worker(app, cmd_tx, restore);
+    }
+}
+
+fn saved_age(now: u64, saved_at: u64) -> String {
+    let minutes = now.saturating_sub(saved_at) / 60;
+    match minutes {
+        0 => "just now".into(),
+        1..=59 => format!("{minutes} min ago"),
+        60..=1439 => format!("{} hr ago", minutes / 60),
+        1440..=2879 => "1 day ago".into(),
+        _ => format!("{} days ago", minutes / 1440),
+    }
+}
+
+fn list_chats(app: &mut AppState) {
+    if let Err(err) = std::fs::read_dir(&app.sessions_dir)
+        && err.kind() != io::ErrorKind::NotFound
+    {
+        app.push_system(format!("Could not list saved chats: {err}"));
+        return;
+    }
+    let now = store::unix_now();
+    let mut summary = String::from("Saved chats:");
+    for (name, turns, model, saved_at) in store::list_in(&app.sessions_dir) {
+        let model = if model.is_empty() { "no model" } else { &model };
+        let unit = if turns == 1 { "turn" } else { "turns" };
+        summary.push_str(&format!("\n{name} · {turns} {unit} · {model} · {}", saved_age(now, saved_at)));
+    }
+    app.push_system(if summary == "Saved chats:" { "No saved chats.".into() } else { summary });
+}
+
+fn handle_slash_command(app: &mut AppState, cmd_line: &str, cmd_tx: &Sender<WorkerCmd>, cancel_flag: &AtomicBool) {
     let mut parts = cmd_line.split_whitespace();
     let cmd = parts.next().unwrap_or("");
     let arg = parts.next().unwrap_or("");
 
     match cmd {
         "/quit" | "/exit" | "/q" => app.should_quit = true,
-        "/help" => app.modal = ModalMode::Help,
+        "/help" => {
+            app.help_scroll = 0;
+            app.modal = ModalMode::Help;
+        }
+        "/save" | "/load" if arg.is_empty() || parts.next().is_some() => app.push_system(format!("Usage: {cmd} <name>")),
+        "/save" => match save_chat(app, arg) {
+            Ok(_) => app.status_toast = Some(format!("Saved chat '{arg}'")),
+            Err(err) => app.push_system(format!("Could not save chat: {err:#}")),
+        },
+        "/load" => load_chat(app, arg, cmd_tx),
+        "/resume" => load_chat(app, store::LAST, cmd_tx),
+        "/sessions" => list_chats(app),
+        "/regen" => regenerate(app, cmd_tx, cancel_flag),
+        "/max" => {
+            if let Ok(n) = arg.parse::<i32>() && (64..=4096).contains(&n) && parts.next().is_none() {
+                app.max_new_tokens = n;
+                app.status_toast = Some(format!("Reply limit set to {n} tokens"));
+            } else {
+                app.push_system("Usage: /max <64..4096>");
+            }
+        }
         "/models" | "/m" => {
             app.local_models = scan_local_models();
             app.modal = ModalMode::Models;
@@ -631,8 +961,9 @@ fn handle_slash_command(app: &mut AppState, cmd_line: &str, cmd_tx: &Sender<Work
         }
         "/clear" => {
             reset_chat(app);
-            let _ = cmd_tx.send(WorkerCmd::ClearKv);
-            app.status_toast = Some("Conversation & KV cache reset".into());
+            if send_worker(app, cmd_tx, WorkerCmd::ClearKv) {
+                app.status_toast = Some("Conversation & KV cache reset".into());
+            }
         }
         "/think" => {
             match arg {
@@ -668,6 +999,9 @@ fn handle_slash_command(app: &mut AppState, cmd_line: &str, cmd_tx: &Sender<Work
                 "bf16" => { app.basil_quant = 2; app.status_toast = Some("Basil-1B quant set to BF16 (reload via /models)".into()); }
                 _ => app.push_system("Usage: /quant <q4|q8|bf16>"),
             }
+        }
+        "/threads" if app.is_generating || app.is_loading => {
+            app.status_toast = Some("Wait for the engine before changing threads".into());
         }
         "/threads" => {
             if let Ok(n) = arg.parse::<i32>() && n >= 1 && n <= app.cpu.logical_cores {
@@ -708,7 +1042,6 @@ fn handle_slash_command(app: &mut AppState, cmd_line: &str, cmd_tx: &Sender<Work
                 let _ = cmd_tx.send(WorkerCmd::ResizeKv { new_ctx: n, kv_quant: kvq });
                 app.governor.last_event = Some(GovernorEvent {
                     summary: format!("Context window resized to {n} tokens"),
-                    saved_tokens: 0,
                     pressure: PressureState::Nominal,
                 });
                 app.clock.trigger_flash();
@@ -758,11 +1091,43 @@ fn handle_slash_command(app: &mut AppState, cmd_line: &str, cmd_tx: &Sender<Work
     }
 }
 
-fn submit_user_message(app: &mut AppState, text: String, cmd_tx: &Sender<WorkerCmd>) {
-    if app.loaded_model.is_none() {
+fn generation_ready(app: &mut AppState) -> bool {
+    if app.worker_stopped {
+        app.status_toast = Some(ENGINE_STOPPED.into());
+    } else if app.is_loading {
+        app.status_toast = Some("Wait for the model to load".into());
+    } else if app.loaded_model.is_none() {
         app.push_system("No model loaded yet. Open /models to load or pull Basil-1B / Nanbeige4.3-3B.");
+    } else {
+        return true;
+    }
+    false
+}
+
+fn regenerate(app: &mut AppState, cmd_tx: &Sender<WorkerCmd>, cancel_flag: &AtomicBool) {
+    if app.is_generating {
+        app.status_toast = Some("Stop generation before regenerating".into());
         return;
     }
+    let mut turns = app.messages.iter().rev().filter(|m| m.role != MessageRole::System);
+    if !matches!(app.messages.last(), Some(m) if m.role == MessageRole::Assistant)
+        || !matches!(turns.nth(1), Some(m) if m.role == MessageRole::User)
+    {
+        app.status_toast = Some("No last reply to regenerate".into());
+        return;
+    }
+    if generation_ready(app) {
+        let reply = app.messages.pop().expect("last message is an assistant reply");
+        app.conv_epoch += 1;
+        app.render_cache.truncate(app.messages.len());
+        if !generate_reply(app, cmd_tx, cancel_flag) {
+            // Put the reply back before the engine stopped message.
+            app.messages.insert(app.messages.len() - 1, reply);
+        }
+    }
+}
+
+fn submit_user_message(app: &mut AppState, text: String, cmd_tx: &Sender<WorkerCmd>, cancel_flag: &AtomicBool) {
     app.messages.push(ChatMessage {
         role: MessageRole::User,
         model_label: "you".into(),
@@ -771,6 +1136,10 @@ fn submit_user_message(app: &mut AppState, text: String, cmd_tx: &Sender<WorkerC
         accent_hint: None,
     });
 
+    generate_reply(app, cmd_tx, cancel_flag);
+}
+
+fn generate_reply(app: &mut AppState, cmd_tx: &Sender<WorkerCmd>, cancel_flag: &AtomicBool) -> bool {
     // Build turn list with harness-level historical `<think>` pruning!
     let mut turns: Vec<ChatTurn> = Vec::new();
     app.governor.pruned_think_tokens = 0;
@@ -792,14 +1161,16 @@ fn submit_user_message(app: &mut AppState, text: String, cmd_tx: &Sender<WorkerC
 
     // Evaluate dynamic context governor BEFORE running the turn!
     let proj_tokens = (est_chars / 3).max(32);
-    if let ContextAction::ShrinkAndThrottle { new_ctx, new_threads, .. } = app.governor.evaluate_before_turn(proj_tokens, 256) {
+    if let ContextAction::ShrinkAndThrottle { new_ctx, new_threads, .. } =
+        app.governor.evaluate_before_turn(proj_tokens, app.max_new_tokens as usize)
+    {
         set_num_threads(new_threads);
         let _ = cmd_tx.send(WorkerCmd::ResizeKv { new_ctx, kv_quant: 1 });
         app.clock.trigger_flash();
     }
 
     let params = FreakyGenParams {
-        max_new_tokens: 512,
+        max_new_tokens: app.max_new_tokens,
         temperature: app.temperature,
         top_p: 0.95,
         top_k: 20,
@@ -812,19 +1183,23 @@ fn submit_user_message(app: &mut AppState, text: String, cmd_tx: &Sender<WorkerC
         n_stop_tokens: 0,
     };
 
-    app.is_generating = true;
-    app.discard_generation = false;
-    app.streaming_text.clear();
-    app.live_diff_tokens.clear();
-    app.auto_scroll = true;
-
-    let _ = cmd_tx.send(WorkerCmd::Generate {
+    cancel_flag.store(false, Ordering::SeqCst);
+    let cmd = WorkerCmd::Generate {
         turns,
         epoch: app.conv_epoch,
         enable_thinking: app.governor.enable_thinking,
         auto_ctx: app.governor.auto_adjust,
         params,
-    });
+    };
+    if !send_worker(app, cmd_tx, cmd) {
+        return false;
+    }
+    app.is_generating = true;
+    app.discard_generation = false;
+    app.streaming_text.clear();
+    app.live_diff_tokens.clear();
+    app.auto_scroll = true;
+    true
 }
 
 /// Deterministic preview states used solely for visual screenshot verification (`--preview <scene>`)
@@ -921,7 +1296,6 @@ fn apply_demo_scene(app: &mut AppState, scene: &str) {
             app.governor.pressure = PressureState::Compacting;
             app.governor.last_event = Some(GovernorEvent {
                 summary: "Dynamic KV compact: kept 64 sink + 4505 recent (~2381 tok freed)".into(),
-                saved_tokens: 2381,
                 pressure: PressureState::Compacting,
             });
             app.clock.trigger_flash();
@@ -971,14 +1345,302 @@ mod tests {
         assert_eq!(app.scroll_offset, 20);
         assert!(app.auto_scroll);
         app.is_generating = true;
-        app.input = "hello".into();
+        app.input.set("hello");
+        app.input.left();
         handle_key(&mut app, KeyCode::Enter, KeyModifiers::NONE, &tx, &cancel);
-        assert_eq!(app.input, "hello");
+        assert_eq!(app.input.text(), "hello");
+        assert_eq!(app.input.cursor(), 4);
         assert!(rx.try_recv().is_err());
-        app.input = "/clear".into();
+        app.input.set("/clear");
+        let old_id = app.chat_id;
         handle_key(&mut app, KeyCode::Enter, KeyModifiers::NONE, &tx, &cancel);
         assert!(cancel.load(Ordering::SeqCst));
         assert!(app.discard_generation);
+        assert_ne!(app.chat_id, old_id);
+        assert_eq!(app.conv_epoch, 2);
         assert!(matches!(rx.try_recv(), Ok(WorkerCmd::ClearKv)));
+    }
+
+    #[test]
+    fn prompt_editing_keys_move_and_delete_at_cursor() {
+        let mut app = AppState::new(CpuInfo::detect());
+        let (tx, rx) = mpsc::channel();
+        let cancel = AtomicBool::new(false);
+        let none = KeyModifiers::NONE;
+        let ctrl = KeyModifiers::CONTROL;
+        app.input.set("a界 bc");
+        let steps = [
+            (KeyCode::Left, none, "a界 bc", 6),
+            (KeyCode::Right, none, "a界 bc", 7),
+            (KeyCode::Char('a'), ctrl, "a界 bc", 0),
+            (KeyCode::Right, none, "a界 bc", 1),
+            (KeyCode::Delete, none, "a bc", 1),
+            (KeyCode::Backspace, none, " bc", 0),
+            (KeyCode::Char('e'), ctrl, " bc", 3),
+            (KeyCode::Char('w'), ctrl, " ", 1),
+            (KeyCode::Char('u'), ctrl, "", 0),
+            (KeyCode::Char('x'), none, "x", 1),
+            (KeyCode::Enter, KeyModifiers::ALT, "x\n", 2),
+            (KeyCode::Char('j'), ctrl, "x\n\n", 3),
+            (KeyCode::Home, none, "x\n\n", 0),
+            (KeyCode::End, none, "x\n\n", 3),
+            (KeyCode::Home, none, "x\n\n", 0),
+            (KeyCode::Char('k'), ctrl, "", 0),
+        ];
+        for (key, mods, expected, cursor) in steps {
+            handle_key(&mut app, key, mods, &tx, &cancel);
+            assert_eq!(app.input.text(), expected, "{mods:?} {key:?}");
+            assert_eq!(app.input.cursor(), cursor, "{mods:?} {key:?}");
+        }
+        app.last_max_scroll.set(20);
+        for (key, mods, offset) in [(KeyCode::End, none, 20), (KeyCode::Up, ctrl, 19), (KeyCode::Down, ctrl, 20), (KeyCode::Home, none, 0)] {
+            handle_key(&mut app, key, mods, &tx, &cancel);
+            assert_eq!(app.scroll_offset, offset);
+        }
+        for line in ["/max 64", "/max 128"] {
+            command(&mut app, line, &tx, &cancel);
+        }
+        app.input.set("draft");
+        for (key, expected) in [(KeyCode::Up, "/max 128"), (KeyCode::Up, "/max 64"), (KeyCode::Down, "/max 128"), (KeyCode::Down, "draft")] {
+            handle_key(&mut app, key, none, &tx, &cancel);
+            assert_eq!(app.input.text(), expected);
+        }
+        app.input.set("a\nb");
+        handle_key(&mut app, KeyCode::Up, none, &tx, &cancel);
+        handle_key(&mut app, KeyCode::Down, none, &tx, &cancel);
+        assert_eq!(app.input.text(), "a\nb");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn bracketed_paste_inserts_without_running_commands() {
+        let mut app = AppState::new(CpuInfo::detect());
+        let (tx, rx) = mpsc::channel();
+        let cancel = AtomicBool::new(false);
+        handle_terminal_event(&mut app, Event::Paste("/quit\r\n/clear\u{3}".into()), &tx, &cancel);
+        assert_eq!(app.input.text(), "/quit\n/clear");
+        assert!(!app.should_quit);
+        assert!(app.messages.is_empty());
+        assert!(rx.try_recv().is_err());
+    }
+
+    struct TestSessions(PathBuf);
+
+    impl TestSessions {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("freakychat-ui-{}", store::new_chat_id()));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestSessions {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).expect("remove test sessions directory");
+        }
+    }
+
+    fn command(app: &mut AppState, text: &str, tx: &Sender<WorkerCmd>, cancel: &AtomicBool) {
+        app.input.set(text);
+        handle_key(app, KeyCode::Enter, KeyModifiers::NONE, tx, cancel);
+    }
+
+    #[test]
+    fn rejected_turn_returns_the_message_to_the_prompt() {
+        let mut app = AppState::new(CpuInfo::detect());
+        apply_demo_scene(&mut app, "nanbeige");
+        let before = app.messages.len();
+        app.messages.push(ChatMessage {
+            role: MessageRole::User,
+            model_label: "you".into(),
+            content: "a very long question".into(),
+            meta_line: None,
+            accent_hint: None,
+        });
+        app.is_generating = true;
+        handle_worker_event(&mut app, WorkerEvent::TurnRejected("does not fit".into()));
+        assert!(!app.is_generating);
+        assert_eq!(app.input.text(), "a very long question");
+        assert_eq!(app.messages.len(), before + 1);
+        assert_eq!(app.messages.last().unwrap().role, MessageRole::System);
+    }
+
+    #[test]
+    fn resuming_the_last_chat_asks_for_its_cached_context() {
+        let dir = TestSessions::new();
+        let mut app = AppState::new(CpuInfo::detect());
+        app.sessions_dir = dir.0.clone();
+        let (tx, rx) = mpsc::channel();
+        apply_demo_scene(&mut app, "nanbeige");
+        app.is_generating = false;
+        let chat_id = app.chat_id;
+        let saved_at = save_chat(&app, store::LAST).unwrap();
+        reset_chat(&mut app);
+        load_chat(&mut app, store::LAST, &tx);
+        assert!(matches!(rx.try_recv(), Ok(WorkerCmd::ClearKv)));
+        let Ok(WorkerCmd::RestoreSnapshot { chat_id: id, stamp, epoch, dir: from }) = rx.try_recv() else {
+            panic!("expected a snapshot restore")
+        };
+        assert_eq!((id, stamp, epoch, from), (chat_id, saved_at, app.conv_epoch, dir.0.clone()));
+    }
+
+    #[test]
+    fn save_load_restores_messages_and_epoch_and_validates_names() {
+        let dir = TestSessions::new();
+        let mut app = AppState::new(CpuInfo::detect());
+        app.sessions_dir = dir.0.clone();
+        let (tx, rx) = mpsc::channel();
+        let cancel = AtomicBool::new(false);
+        apply_demo_scene(&mut app, "nanbeige");
+        app.is_generating = false;
+        app.push_system("note");
+        let chat_id = app.chat_id;
+        let expected = app.messages.iter().map(|m| (m.role, m.content.clone(), m.meta_line.clone(), m.accent_hint)).collect::<Vec<_>>();
+        command(&mut app, "/save notes", &tx, &cancel);
+        reset_chat(&mut app);
+        let epoch = app.conv_epoch;
+        command(&mut app, "/load notes", &tx, &cancel);
+        assert_eq!(app.chat_id, chat_id);
+        assert_eq!(app.conv_epoch, epoch + 1);
+        assert_eq!(app.messages.iter().map(|m| (m.role, m.content.clone(), m.meta_line.clone(), m.accent_hint)).collect::<Vec<_>>(), expected);
+        assert!(matches!(rx.try_recv(), Ok(WorkerCmd::ClearKv)));
+        command(&mut app, "/save ../escape", &tx, &cancel);
+        assert!(app.messages.last().unwrap().content.contains("Session names"));
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
+        app.is_generating = true;
+        command(&mut app, "/load notes", &tx, &cancel);
+        assert_eq!(app.conv_epoch, epoch + 1);
+        assert!(app.status_toast.as_deref().unwrap().contains("Wait"));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn saved_model_path_is_committed_only_after_loading() {
+        let dir = TestSessions::new();
+        let path = dir.0.join("test.gguf");
+        std::fs::write(&path, []).unwrap();
+        let mut app = AppState::new(CpuInfo::detect());
+        app.sessions_dir = dir.0.clone();
+        let (tx, rx) = mpsc::channel();
+        let cancel = AtomicBool::new(false);
+        let saved = SavedChat::new(42, path.clone(), "test model".into(), Vec::new());
+        store::save_in(&dir.0, store::LAST, &saved).unwrap();
+        command(&mut app, "/resume", &tx, &cancel);
+        assert!(matches!(rx.try_recv(), Ok(WorkerCmd::ClearKv)));
+        assert!(matches!(rx.try_recv(), Ok(WorkerCmd::LoadLocal { model, .. }) if model.path == path));
+        assert!(app.loaded_path.is_none());
+        assert!(app.is_loading);
+        apply_demo_scene(&mut app, "nanbeige");
+        let info = app.loaded_model.take().unwrap();
+        handle_worker_event(&mut app, WorkerEvent::ModelLoaded { info, display_name: saved.model_name });
+        assert_eq!(app.loaded_path.as_ref(), Some(&path));
+        handle_worker_event(&mut app, WorkerEvent::ModelUnloaded);
+        assert!(app.loaded_path.is_none());
+    }
+
+    #[test]
+    fn regen_replaces_only_last_reply_and_uses_token_limit() {
+        let mut app = AppState::new(CpuInfo::detect());
+        let (tx, rx) = mpsc::channel();
+        let cancel = AtomicBool::new(false);
+        apply_demo_scene(&mut app, "nanbeige");
+        app.is_generating = false;
+        app.governor.auto_adjust = false;
+        let earlier = app.messages.clone();
+        app.messages.extend(earlier.clone());
+        let epoch = app.conv_epoch;
+        command(&mut app, "/max 1024", &tx, &cancel);
+        command(&mut app, "/regen", &tx, &cancel);
+        assert_eq!(app.messages.len(), 3);
+        assert_eq!(app.messages[1].content, earlier[1].content);
+        assert_eq!(app.conv_epoch, epoch + 1);
+        let WorkerCmd::Generate { turns, params, epoch: sent_epoch, .. } = rx.try_recv().unwrap() else { panic!("expected regeneration") };
+        assert_eq!(sent_epoch, epoch + 1);
+        assert_eq!(params.max_new_tokens, 1024);
+        assert_eq!(turns.iter().map(|t| t.role.as_str()).collect::<Vec<_>>(), ["user", "assistant", "user"]);
+        assert_eq!(turns[2].content, earlier[0].content);
+        assert!(app.is_generating);
+        command(&mut app, "/regen", &tx, &cancel);
+        assert_eq!(app.conv_epoch, epoch + 1);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn max_tokens_are_bounded_and_thread_changes_wait_for_idle() {
+        let mut app = AppState::new(CpuInfo::detect());
+        let (tx, rx) = mpsc::channel();
+        let cancel = AtomicBool::new(false);
+        assert_eq!(app.max_new_tokens, 512);
+        for (input, expected) in [("/max 64", 64), ("/max 63", 64), ("/max 4096", 4096), ("/max 4097", 4096), ("/max x", 4096)] {
+            command(&mut app, input, &tx, &cancel);
+            assert_eq!(app.max_new_tokens, expected);
+        }
+        app.is_generating = true;
+        let before = app.governor.active_threads;
+        command(&mut app, "/threads 1", &tx, &cancel);
+        assert_eq!(app.governor.active_threads, before);
+        assert!(app.status_toast.as_deref().unwrap().contains("changing threads"));
+        assert!(rx.try_recv().is_err());
+    }
+
+    fn done(generated_tokens: i32) -> WorkerEvent {
+        WorkerEvent::GenerationDone {
+            full_text: "answer".into(),
+            stats: crate::ffi::FreakyGenStats { generated_tokens, ..Default::default() },
+            model_label: "Basil-1B".into(),
+        }
+    }
+
+    #[test]
+    fn zero_tokens_do_not_add_an_assistant_message_or_autosave() {
+        let dir = TestSessions::new();
+        let mut app = AppState::new(CpuInfo::detect());
+        app.sessions_dir = dir.0.clone();
+        app.is_generating = true;
+        app.streaming_text.push_str("<think>");
+        handle_worker_event(&mut app, done(0));
+        assert!(app.messages.is_empty());
+        assert!(!app.is_generating);
+        assert!(app.streaming_text.is_empty());
+        assert!(!dir.0.join("last.json").exists());
+        assert_eq!(app.status_toast.as_deref(), Some("Stopped before the first token"));
+    }
+
+    #[test]
+    fn reply_autosaves_and_reports_consecutive_save_errors_once() {
+        let dir = TestSessions::new();
+        let mut app = AppState::new(CpuInfo::detect());
+        app.sessions_dir = dir.0.clone();
+        handle_worker_event(&mut app, done(1));
+        let chat = store::load_in(&dir.0, store::LAST).unwrap();
+        assert_eq!(chat.chat_id, app.chat_id);
+        assert_eq!(chat.messages[0].content, "answer");
+        app.sessions_dir = dir.0.join("last.json");
+        handle_worker_event(&mut app, done(1));
+        handle_worker_event(&mut app, done(1));
+        assert_eq!(app.messages.iter().filter(|m| m.role == MessageRole::System).count(), 1);
+    }
+
+    #[test]
+    fn second_interrupt_quits_and_worker_stop_is_reported_once() {
+        let mut app = AppState::new(CpuInfo::detect());
+        let (tx, _rx) = mpsc::channel();
+        let cancel = AtomicBool::new(false);
+        app.is_generating = true;
+        let key = KeyCode::Char('c');
+        handle_key(&mut app, key, KeyModifiers::CONTROL, &tx, &cancel);
+        assert!(cancel.load(Ordering::SeqCst));
+        assert!(!app.should_quit);
+        handle_key(&mut app, key, KeyModifiers::CONTROL, &tx, &cancel);
+        assert!(app.should_quit);
+        app.should_quit = false;
+        app.is_loading = true;
+        mark_worker_stopped(&mut app);
+        mark_worker_stopped(&mut app);
+        assert!(!app.is_generating && !app.is_loading);
+        assert_eq!(app.messages.len(), 1);
+        assert_eq!(app.messages[0].content, ENGINE_STOPPED);
+        handle_key(&mut app, key, KeyModifiers::CONTROL, &tx, &cancel);
+        assert!(app.should_quit);
     }
 }

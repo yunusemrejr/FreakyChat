@@ -23,39 +23,24 @@ impl PressureState {
 #[derive(Debug, Clone)]
 pub struct GovernorEvent {
     pub summary: String,
-    pub saved_tokens: usize,
     pub pressure: PressureState,
 }
 
 #[derive(Debug, Clone)]
 pub struct HostTelemetry {
     pub avail_ram_gb: f64,
-    pub total_ram_gb: f64,
-    pub load_1m: f64,
 }
 
 impl HostTelemetry {
     pub fn sample() -> Self {
-        let mut total_kb = 0u64;
-        let mut avail_kb = 0u64;
-        if let Ok(txt) = fs::read_to_string("/proc/meminfo") {
-            for line in txt.lines() {
-                if let Some(rest) = line.strip_prefix("MemTotal:") {
-                    total_kb = rest.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
-                } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
-                    avail_kb = rest.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
-                }
-            }
-        }
-        let load_1m = fs::read_to_string("/proc/loadavg")
+        let avail_kb = fs::read_to_string("/proc/meminfo")
             .ok()
-            .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
-            .unwrap_or(0.0);
-        Self {
-            avail_ram_gb: avail_kb as f64 / (1024.0 * 1024.0),
-            total_ram_gb: total_kb as f64 / (1024.0 * 1024.0),
-            load_1m,
-        }
+            .and_then(|txt| {
+                let rest = txt.lines().find_map(|line| line.strip_prefix("MemAvailable:"))?;
+                rest.split_whitespace().next()?.parse::<u64>().ok()
+            })
+            .unwrap_or(0);
+        Self { avail_ram_gb: avail_kb as f64 / (1024.0 * 1024.0) }
     }
 }
 
@@ -133,7 +118,6 @@ impl ContextGovernor {
                 if self.kv_quant_q8 { "Q8_0" } else { "F16" },
                 self.active_threads
             ),
-            saved_tokens: 0,
             pressure: PressureState::Nominal,
         });
     }
@@ -201,7 +185,6 @@ impl ContextGovernor {
                     "RAM guard ({:.1} GiB free) -> ctx {}, {} threads, Q8 KV",
                     host.avail_ram_gb, target_ctx, new_threads
                 ),
-                saved_tokens: (self.active_ctx - target_ctx).max(0) as usize,
                 pressure: PressureState::Guarded,
             };
             self.last_event = Some(ev.clone());
@@ -209,7 +192,6 @@ impl ContextGovernor {
                 return ContextAction::ShrinkAndThrottle {
                     new_ctx: target_ctx,
                     new_threads,
-                    event: ev,
                 };
             }
             return ContextAction::None;
@@ -245,7 +227,6 @@ pub enum ContextAction {
     ShrinkAndThrottle {
         new_ctx: i32,
         new_threads: i32,
-        event: GovernorEvent,
     },
 }
 

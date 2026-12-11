@@ -25,14 +25,16 @@ pub fn render_app(f: &mut Frame, app: &AppState) {
     }
 
     // Minimalist 3-zone vertical stack (zero sidebars!)
-    let composer_height = if app.active_download.is_some() { 5 } else { 4 };
+    let input_rows = app.input.text().split('\n').take(6).count() as u16;
+    let composer_height = (3 + input_rows + u16::from(app.active_download.is_some()))
+        .min(area.height.saturating_sub(2).max(1));
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(1),              // Slim animated 1-line header
             Constraint::Length(1),              // Subtle 1-line hairline / governor banner
-            Constraint::Min(8),                 // Open borderless conversation canvas
-            Constraint::Length(composer_height),// Floating bottom composer
+            Constraint::Min(0),                // Open borderless conversation canvas
+            Constraint::Length(composer_height), // Floating bottom composer
         ])
         .split(area);
 
@@ -511,11 +513,17 @@ fn render_welcome(f: &mut Frame, area: Rect, app: &AppState, pal: &Palette, ligh
 
 fn render_composer(f: &mut Frame, area: Rect, app: &AppState, pal: &Palette, light_mode: bool) {
     let accent = active_accent(app, pal);
+    if area.height < 3 {
+        render_input(f, area, app, pal, accent);
+        return;
+    }
+    let show_download = app.active_download.is_some() && area.height >= 4;
     let mut rows = vec![Constraint::Length(1)];
-    if app.active_download.is_some() {
+    if show_download {
         rows.push(Constraint::Length(1));
     }
-    rows.push(Constraint::Length(1));
+    let input_height = app.input.text().split('\n').take(6).count() as u16;
+    rows.push(Constraint::Length(input_height.min(area.height - 2 - u16::from(show_download))));
     rows.push(Constraint::Length(1));
 
     let chunks = Layout::default()
@@ -538,7 +546,7 @@ fn render_composer(f: &mut Frame, area: Rect, app: &AppState, pal: &Palette, lig
 
     let mut next_idx = 1;
     // Optional animated download / quantization bar
-    if let Some(dl) = &app.active_download {
+    if let Some(dl) = app.active_download.as_ref().filter(|_| show_download) {
         let pct = if dl.total_bytes > 0 {
             (dl.downloaded_bytes as f64 / dl.total_bytes as f64).clamp(0.0, 1.0)
         } else {
@@ -564,28 +572,7 @@ fn render_composer(f: &mut Frame, area: Rect, app: &AppState, pal: &Palette, lig
         next_idx += 1;
     }
 
-    // 2. Clean floating input line
-    let prompt_glyph = if app.is_generating { braille_spinner(app.clock.tick) } else { "❯" };
-    let input_line = if app.input.is_empty() {
-        Line::from(vec![
-            Span::styled(format!(" {prompt_glyph} "), Style::default().fg(accent).add_modifier(Modifier::BOLD)),
-            Span::styled(
-                if app.is_generating {
-                    "generating… press Esc or Ctrl+C to stop"
-                } else {
-                    "Ask anything, or type /models · /pull · /ctx · /help"
-                },
-                Style::default().fg(pal.fg_dim),
-            ),
-        ])
-    } else {
-        Line::from(vec![
-            Span::styled(format!(" {prompt_glyph} "), Style::default().fg(accent).add_modifier(Modifier::BOLD)),
-            Span::styled(app.input.clone(), Style::default().fg(pal.fg)),
-            Span::styled("▎", Style::default().fg(accent)),
-        ])
-    };
-    f.render_widget(Paragraph::new(input_line), chunks[next_idx]);
+    render_input(f, chunks[next_idx], app, pal, accent);
 
     // 3. Quiet bottom hint strip (adapts cleanly to compact 80-col and wide terminals)
     let think_tag = if app.governor.enable_thinking { "think:on" } else { "think:off" };
@@ -606,6 +593,76 @@ fn render_composer(f: &mut Frame, area: Rect, app: &AppState, pal: &Palette, lig
         ),
     ]);
     f.render_widget(Paragraph::new(hint_line), chunks[next_idx + 1]);
+}
+
+fn render_input(f: &mut Frame, area: Rect, app: &AppState, pal: &Palette, accent: Color) {
+    if area.is_empty() {
+        return;
+    }
+    let prompt_glyph = if app.is_generating { braille_spinner(app.clock.tick) } else { "❯" };
+    let prompt = match area.width {
+        1 => String::new(),
+        2 | 3 => prompt_glyph.to_owned(),
+        _ => format!(" {prompt_glyph} "),
+    };
+    let prefix_width = prompt.width();
+    let prefix_style = Style::default().fg(accent).add_modifier(Modifier::BOLD);
+    let width = area.width as usize - prefix_width;
+    let text = app.input.text();
+    let before = &text[..app.input.cursor()];
+    let cursor_row = before.bytes().filter(|&b| b == b'\n').count();
+    let before_cursor = before.rsplit('\n').next().unwrap_or_default();
+    let row_start = (cursor_row + 1).saturating_sub(area.height as usize);
+    let mut cursor_col = 0;
+    let lines: Vec<_> = text.split('\n').enumerate().skip(row_start).take(area.height as usize)
+        .map(|(row, line)| {
+            let mut spans = vec![Span::styled(
+                if row == row_start { prompt.clone() } else { " ".repeat(prefix_width) },
+                prefix_style,
+            )];
+            if app.input.is_empty() {
+                spans.push(Span::styled(
+                    if app.is_generating {
+                        "generating… press Esc or Ctrl+C to stop"
+                    } else {
+                        "Ask anything, or type /models · /pull · /ctx · /help"
+                    },
+                    Style::default().fg(pal.fg_dim),
+                ));
+            } else {
+                let start = if row == cursor_row {
+                    let start = visible_input_start(before_cursor, width);
+                    cursor_col = before_cursor[start..].width().min(width - 1);
+                    start
+                } else {
+                    0
+                };
+                spans.push(Span::styled(&line[start..], Style::default().fg(pal.fg)));
+                if row == cursor_row && before_cursor.len() == line.len() {
+                    spans.push(Span::styled("▎", Style::default().fg(accent)));
+                }
+            }
+            Line::from(spans)
+        }).collect();
+    f.render_widget(Paragraph::new(lines), area);
+    if app.modal == ModalMode::None {
+        f.set_cursor_position((area.x + (prefix_width + cursor_col) as u16, area.y + (cursor_row - row_start) as u16));
+    }
+}
+
+fn visible_input_start(before_cursor: &str, width: usize) -> usize {
+    // Leave one cell for the cursor even when the text reaches the right edge.
+    if before_cursor.width() < width {
+        return 0;
+    }
+    let mut cells = 0;
+    for (index, ch) in before_cursor.char_indices().rev() {
+        cells += ch.width().unwrap_or(0);
+        if cells >= width {
+            return index + ch.len_utf8();
+        }
+    }
+    0
 }
 
 fn render_modal(f: &mut Frame, area: Rect, app: &AppState, pal: &Palette, light_mode: bool) {
@@ -637,7 +694,7 @@ fn render_modal(f: &mut Frame, area: Rect, app: &AppState, pal: &Palette, light_
 
     match app.modal {
         ModalMode::Models => render_models_modal(f, inner, app, pal, light_mode),
-        ModalMode::Help => render_help_modal(f, inner, pal),
+        ModalMode::Help => render_help_modal(f, inner, app, pal),
         ModalMode::None => {}
     }
 }
@@ -789,37 +846,65 @@ fn render_inspect_lines(lines: &mut Vec<Line<'static>>, insp: &HfInspectResult, 
     ]));
 }
 
-fn render_help_modal(f: &mut Frame, area: Rect, pal: &Palette) {
+fn render_help_modal(f: &mut Frame, area: Rect, app: &AppState, pal: &Palette) {
     let items = [
-        ("/models", "Open local models & curated Ryzen 5 HuggingFace catalog"),
-        ("/pull <id|owner/repo>", "Check compatibility & download a model from HuggingFace"),
-        ("/inspect <owner/repo>", "Inspect HuggingFace repo compatibility for your CPU/RAM"),
-        ("/ctx <tokens|compact|auto>", "Adjust dynamic context window or trigger RoPE KV compaction"),
-        ("/think [on|off|show|hide|toggle]", "Set generation or reasoning display; Ctrl+T toggles display"),
-        ("/mode <fast|balanced|stepwise>", "Set Basil-1B diffusion block-commit mode"),
-        ("/loops <1..4>", "Tune Basil-1B core loop depth (4=max quality, 2=turbo)"),
-        ("/quant <q4|q8|bf16>", "Select Basil-1B FCQ quantization tier"),
-        ("/threads <n>", "Set Zen3 CPU worker threads (default: physical core count)"),
-        ("/temp <0.0..2.0>", "Set sampling temperature (0 = greedy, default 0.6)"),
-        ("/bench", "Run C++20 AVX2/FMA/F16C kernel self-test & throughput benchmark"),
-        ("/theme", "Cycle color theme (prism-ink · native-term · daylight)"),
-        ("/clear", "Clear conversation & KV cache"),
+        ("/models · Ctrl+O · F2", "Open models"),
+        ("/pull <id|owner/repo>", "Download a compatible model"),
+        ("/search <query>", "Search HuggingFace"),
+        ("/inspect <owner/repo>", "Check model compatibility"),
+        ("/ctx [tokens|compact|auto]", "Manage the context window"),
+        ("/think [on|off|show|hide|toggle]", "Set reasoning options; Ctrl+T toggles display"),
+        ("/mode <fast|balanced|stepwise>", "Set Basil-1B decode mode"),
+        ("/loops <1..4>", "Set Basil-1B loop depth"),
+        ("/quant <q4|q8|bf16>", "Set Basil-1B quantization; reload to apply"),
+        ("/threads <n>", "Set engine threads while idle"),
+        ("/temp <0.0..2.0>", "Set sampling temperature"),
+        ("/max <64..4096>", "Set reply token limit (default 512)"),
+        ("/bench", "Run the SIMD test and benchmark"),
+        ("/theme", "Cycle themes"),
+        ("/clear · Ctrl+L", "Clear chat and KV cache"),
+        ("/save <name>", "Save this chat"),
+        ("/load <name>", "Open a saved chat while idle"),
+        ("/sessions", "List saved chats"),
+        ("/resume · --resume (-r)", "Open the last autosaved chat"),
+        ("/regen", "Regenerate the last reply while idle"),
+        ("Enter", "Submit the prompt or command"),
+        ("Alt+Enter · Ctrl+J", "Insert a line break"),
+        ("Paste", "Insert text without submitting"),
+        ("Left · Right", "Move the prompt cursor"),
+        ("Backspace · Delete", "Delete before / at the cursor"),
+        ("Ctrl+A · Ctrl+E", "Move to start / end of input"),
+        ("Ctrl+U · Ctrl+K", "Delete to start / end of input"),
+        ("Ctrl+W", "Delete the word to the left"),
+        ("Up · Down", "Recall input when it has one line"),
+        ("Ctrl+Up · Ctrl+Down", "Scroll the chat one line"),
+        ("Home · End", "Move cursor, or jump in chat if input is empty"),
+        ("Page Up · Page Down", "Scroll the chat eight lines"),
+        ("Esc", "Stop generation or close a modal"),
+        ("Ctrl+C", "Stop generation; press again while stopping to quit"),
         ("/quit", "Exit FreakyChat"),
     ];
-    let mut lines = vec![
-        Line::from(Span::styled(
-            "Minimalist local chat engine — press Esc to return",
-            Style::default().fg(pal.fg_muted),
-        )),
-        Line::raw(""),
-    ];
+    let mut lines = vec![Line::from(Span::styled(
+        "Up/Down scroll · Esc close", Style::default().fg(pal.fg_muted),
+    )), Line::raw("")];
+    let label_style = Style::default().fg(pal.basil_lime).add_modifier(Modifier::BOLD);
+    let text_style = Style::default().fg(pal.fg);
+    let width = area.width as usize;
     for (cmd, desc) in items {
-        lines.push(Line::from(vec![
-            Span::styled(format!("  {:<30}", cmd), Style::default().fg(pal.basil_lime).add_modifier(Modifier::BOLD)),
-            Span::styled(desc, Style::default().fg(pal.fg)),
-        ]));
+        if 33 + desc.width() <= width {
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {cmd:<31}"), label_style),
+                Span::styled(desc, text_style),
+            ]));
+        } else {
+            lines.extend(wrap_text(cmd, width).into_iter().map(|line| Line::styled(line, label_style)));
+            lines.extend(wrap_text(desc, width).into_iter().map(|line| Line::styled(line, text_style)));
+        }
     }
-    f.render_widget(Paragraph::new(lines), area);
+    let max_scroll = (lines.len() as u16).saturating_sub(area.height);
+    app.help_max_scroll.set(max_scroll);
+    let scroll = app.help_scroll.min(max_scroll);
+    f.render_widget(Paragraph::new(lines).scroll((scroll, 0)), area);
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1231,6 +1316,53 @@ Answer.
             after += start.elapsed();
         }
         println!("2,000 messages, {FRAMES} warm frames per path: before {:?}/frame, after {:?}/frame", before / FRAMES, after / FRAMES);
+    }
+
+    fn composer_frame(app: &AppState, width: u16, height: u16) -> (ratatui::buffer::Buffer, ratatui::layout::Position) {
+        use ratatui::{Terminal, backend::{Backend, TestBackend}};
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|f| render_app(f, app)).unwrap();
+        let cursor = terminal.backend_mut().get_cursor_position().unwrap();
+        (terminal.backend().buffer().clone(), cursor)
+    }
+
+    #[test]
+    fn composer_cursor_uses_multibyte_cell_width() {
+        let mut app = AppState::new(crate::ffi::CpuInfo::detect());
+        app.input.insert_str("é界a");
+        app.input.left();
+        let (buffer, cursor) = composer_frame(&app, 80, 24);
+        assert_eq!(cursor.x, 6);
+        assert_eq!(buffer[(cursor.x, cursor.y)].symbol(), "a");
+    }
+
+    #[test]
+    fn composer_scrolls_ten_pasted_lines_to_six_visible_rows() {
+        let mut app = AppState::new(crate::ffi::CpuInfo::detect());
+        app.input.insert_str("0\n1\n2\n3\n4\n5\n6\n7\n8\n9");
+        let (buffer, cursor) = composer_frame(&app, 80, 24);
+        assert_eq!(cursor.x, 4);
+        for (row, digit) in (cursor.y - 5..=cursor.y).zip(["4", "5", "6", "7", "8", "9"]) {
+            assert_eq!(buffer[(3, row)].symbol(), digit);
+        }
+        assert_ne!(buffer[(3, cursor.y - 6)].symbol(), "3");
+        app.input.home();
+        let (buffer, cursor) = composer_frame(&app, 80, 24);
+        assert_eq!(buffer[(cursor.x, cursor.y)].symbol(), "0");
+    }
+
+    #[test]
+    fn composer_keeps_cursor_visible_in_long_input_and_tiny_terminal() {
+        let mut app = AppState::new(crate::ffi::CpuInfo::detect());
+        app.input.insert_str(&format!("first\n{}界z", "a".repeat(100)));
+        app.input.left();
+        for (width, height) in [(40, 24), (20, 6)] {
+            let (buffer, cursor) = composer_frame(&app, width, height);
+            assert_eq!(cursor.x, width - 1);
+            assert!(cursor.y < height);
+            assert_eq!(buffer[(cursor.x, cursor.y)].symbol(), "z");
+            assert_eq!(buffer[(cursor.x - 2, cursor.y)].symbol(), "界");
+        }
     }
 
     #[test]
