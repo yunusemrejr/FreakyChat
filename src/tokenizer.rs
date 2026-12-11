@@ -52,6 +52,21 @@ pub struct BuiltPrompt {
     pub prefilled_think: bool,
 }
 
+/// Token pieces of a chat format; see [`FreakyTokenizer::chat_pieces`].
+pub struct ChatPieces {
+    pub head: Vec<i32>,
+    pub assistant_open: Vec<i32>,
+    pub assistant_close: Vec<i32>,
+    pub prefilled_think: bool,
+    pub stop_ids: Vec<i32>,
+}
+
+enum ChatStyle {
+    ChatMl { start: i32, end: i32 },
+    Llama3 { header_start: i32, header_end: i32, eot: i32 },
+    Generic,
+}
+
 pub struct FreakyTokenizer {
     pub kind: TokenizerKind,
     pub id_to_token: Vec<String>,
@@ -658,100 +673,120 @@ impl FreakyTokenizer {
         String::from_utf8_lossy(&self.decode_bytes(ids)).into_owned()
     }
 
-    /// Format multi-turn chat prompt accurately for Basil-1B, Nanbeige4.3-3B, or ChatML/Llama3 models
+    fn chat_style(&self, is_basil: bool) -> ChatStyle {
+        let im_start = self.token_id("<|im_start|>");
+        let im_end = self.token_id("<|im_end|>");
+        if is_basil {
+            // Basil-1B formatting.py protocol uses ChatML with fixed fallback ids.
+            return ChatStyle::ChatMl { start: im_start.unwrap_or(2), end: im_end.unwrap_or(3) };
+        }
+        if let (Some(start), Some(end)) = (im_start, im_end) {
+            return ChatStyle::ChatMl { start, end };
+        }
+        if let (Some(header_start), Some(header_end), Some(eot)) = (
+            self.token_id("<|start_header_id|>"),
+            self.token_id("<|end_header_id|>"),
+            self.token_id("<|eot_id|>"),
+        ) {
+            return ChatStyle::Llama3 { header_start, header_end, eot };
+        }
+        ChatStyle::Generic
+    }
+
+    /// Tokens of one complete, closed chat turn in the model's chat format.
+    pub fn encode_turn(&self, turn: &ChatTurn, is_basil: bool) -> Vec<i32> {
+        match self.chat_style(is_basil) {
+            ChatStyle::ChatMl { start, end } => {
+                let mut toks = vec![start];
+                toks.extend(self.encode_plain(&format!("{}\n{}", turn.role, turn.content)));
+                toks.push(end);
+                toks.extend(self.encode_plain("\n"));
+                toks
+            }
+            ChatStyle::Llama3 { header_start, header_end, eot } => {
+                let mut toks = vec![header_start];
+                toks.extend(self.encode_plain(&turn.role));
+                toks.push(header_end);
+                toks.extend(self.encode_plain(&format!("\n\n{}", turn.content)));
+                toks.push(eot);
+                toks
+            }
+            ChatStyle::Generic => self.encode_plain(&format!("{}: {}\n", turn.role, turn.content)),
+        }
+    }
+
+    /// The fixed token pieces around the turns: what precedes the first turn, what opens the
+    /// assistant's reply (including any `<think>` prefill) and what closes a reply that
+    /// generation left open. A prompt is `head + turns + assistant_open`, so a conversation
+    /// can be extended turn by turn without re-encoding what is already in the KV cache.
+    pub fn chat_pieces(&self, is_basil: bool, enable_thinking: bool) -> ChatPieces {
+        let mut stop_ids = Vec::new();
+        for name in ["<|im_end|>", "<|eot_id|>", "<|endoftext|>"] {
+            if let Some(id) = self.token_id(name) { stop_ids.push(id); }
+        }
+        let mut pieces = ChatPieces {
+            head: Vec::new(),
+            assistant_open: Vec::new(),
+            assistant_close: Vec::new(),
+            prefilled_think: false,
+            stop_ids,
+        };
+        match self.chat_style(is_basil) {
+            ChatStyle::ChatMl { start, end } => {
+                pieces.assistant_open.push(start);
+                pieces.assistant_open.extend(self.encode_plain("assistant\n"));
+                pieces.assistant_close.push(end);
+                pieces.assistant_close.extend(self.encode_plain("\n"));
+                if !enable_thinking {
+                    // no-think prefill: <think>\n\n</think>\n\n
+                    pieces.assistant_open.extend(self.encode("<think>\n\n</think>\n\n", false));
+                } else if !is_basil && self.template_prefills_think() {
+                    pieces.assistant_open.extend(self.encode("<think>\n", false));
+                    pieces.prefilled_think = true;
+                }
+            }
+            ChatStyle::Llama3 { header_start, header_end, eot } => {
+                pieces.head.push(self.bos_id);
+                pieces.assistant_open.push(header_start);
+                pieces.assistant_open.extend(self.encode_plain("assistant"));
+                pieces.assistant_open.push(header_end);
+                pieces.assistant_open.extend(self.encode_plain("\n\n"));
+                pieces.assistant_close.push(eot);
+            }
+            ChatStyle::Generic => {
+                pieces.head = self.encode("", true);
+                pieces.assistant_open = self.encode_plain("assistant: ");
+                pieces.assistant_close = self.encode_plain("\n");
+            }
+        }
+        pieces
+    }
+
+    /// Whether the model's chat template opens the reply with `<think>\n` when thinking is on.
+    fn template_prefills_think(&self) -> bool {
+        let generation = self.chat_template.rsplit_once("if add_generation_prompt").map(|(_, section)| section).unwrap_or(&self.chat_template);
+        let enabled_branch = if let Some((_, conditional)) = generation.split_once("enable_thinking is false") {
+            conditional.split_once("else").map(|(_, branch)| branch).unwrap_or("")
+        } else {
+            generation
+        };
+        enabled_branch.contains("<think>\\n") || enabled_branch.contains("<think>\n")
+    }
+
+    /// Full prompt for a list of turns: `head + turns + assistant_open`.
     pub fn build_chat_prompt(
         &self,
         turns: &[ChatTurn],
         is_basil: bool,
         enable_thinking: bool,
     ) -> BuiltPrompt {
-        let mut prefilled_think = false;
-        let im_start = self.token_id("<|im_start|>");
-        let im_end = self.token_id("<|im_end|>");
-        let eot_llama3 = self.token_id("<|eot_id|>");
-
-        let mut stop_ids = Vec::new();
-        if let Some(id) = im_end { stop_ids.push(id); }
-        if let Some(id) = eot_llama3 { stop_ids.push(id); }
-        if let Some(id) = self.token_id("<|endoftext|>") { stop_ids.push(id); }
-
-        if is_basil {
-            // Exact Basil-1B formatting.py protocol:
-            // <|im_start|>{role}\n{content}<|im_end|>\n ... <|im_start|>assistant\n
-            // no-think prefill: <think>\n\n</think>\n\n
-            let ims = im_start.unwrap_or(2);
-            let ime = im_end.unwrap_or(3);
-            let mut toks = Vec::new();
-            for t in turns {
-                toks.push(ims);
-                toks.extend(self.encode_plain(&format!("{}\n{}", t.role, t.content)));
-                toks.push(ime);
-                toks.extend(self.encode_plain("\n"));
-            }
-            toks.push(ims);
-            toks.extend(self.encode_plain("assistant\n"));
-            if !enable_thinking {
-                toks.extend(self.encode("<think>\n\n</think>\n\n", false));
-            }
-            return BuiltPrompt { tokens: toks, stop_ids, prefilled_think };
-        }
-
-        // ChatML (Nanbeige4.3-3B, Qwen2/2.5/3, SmolLM2)
-        if let (Some(ims), Some(ime)) = (im_start, im_end) {
-            let mut toks = Vec::new();
-            for t in turns {
-                toks.push(ims);
-                toks.extend(self.encode_plain(&format!("{}\n{}", t.role, t.content)));
-                toks.push(ime);
-                toks.extend(self.encode_plain("\n"));
-            }
-            toks.push(ims);
-            toks.extend(self.encode_plain("assistant\n"));
-            if !enable_thinking {
-                toks.extend(self.encode("<think>\n\n</think>\n\n", false));
-            }
-            let generation = self.chat_template.rsplit_once("if add_generation_prompt").map(|(_, section)| section).unwrap_or(&self.chat_template);
-            let enabled_branch = if let Some((_, conditional)) = generation.split_once("enable_thinking is false") {
-                conditional.split_once("else").map(|(_, branch)| branch).unwrap_or("")
-            } else {
-                generation
-            };
-            if enable_thinking && (enabled_branch.contains("<think>\\n") || enabled_branch.contains("<think>\n")) {
-                toks.extend(self.encode("<think>\n", false));
-                prefilled_think = true;
-            }
-            return BuiltPrompt { tokens: toks, stop_ids, prefilled_think };
-        }
-
-        // Llama-3 header format
-        if let (Some(sh), Some(eh), Some(eot)) = (
-            self.token_id("<|start_header_id|>"),
-            self.token_id("<|end_header_id|>"),
-            eot_llama3,
-        ) {
-            let mut toks = Vec::new();
-            toks.push(self.bos_id);
-            for t in turns {
-                toks.push(sh);
-                toks.extend(self.encode_plain(&t.role));
-                toks.push(eh);
-                toks.extend(self.encode_plain(&format!("\n\n{}", t.content)));
-                toks.push(eot);
-            }
-            toks.push(sh);
-            toks.extend(self.encode_plain("assistant"));
-            toks.push(eh);
-            toks.extend(self.encode_plain("\n\n"));
-            return BuiltPrompt { tokens: toks, stop_ids, prefilled_think };
-        }
-
-        // Generic fallback
-        let mut s = String::new();
+        let pieces = self.chat_pieces(is_basil, enable_thinking);
+        let mut tokens = pieces.head;
         for t in turns {
-            s.push_str(&format!("{}: {}\n", t.role, t.content));
+            tokens.extend(self.encode_turn(t, is_basil));
         }
-        s.push_str("assistant: ");
-        BuiltPrompt { tokens: self.encode(&s, true), stop_ids, prefilled_think }
+        tokens.extend(pieces.assistant_open);
+        BuiltPrompt { tokens, stop_ids: pieces.stop_ids, prefilled_think: pieces.prefilled_think }
     }
 }
 

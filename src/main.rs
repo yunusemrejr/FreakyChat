@@ -1,6 +1,8 @@
 mod context;
 mod ffi;
 mod hf;
+mod session;
+mod store;
 mod tokenizer;
 mod tui;
 

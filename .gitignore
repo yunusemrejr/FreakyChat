@@ -21,3 +21,6 @@
 /tmp
 .vscode/
 .idea/
+
+# Agent worktrees
+/.claude/
