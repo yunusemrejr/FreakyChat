@@ -214,6 +214,9 @@ impl Session {
         let mut notices = Vec::new();
         if cap != old_cap {
             let got = kv.resize(cap).map_err(TurnError::Kv)?;
+            if got < cap {
+                return Err(TurnError::Kv(anyhow::anyhow!("context grew to {got} tokens instead of {cap}")));
+            }
             notices.push(Notice::Grew { from: old_cap, to: got });
         }
         let mut kv_len = if appendable { self.kv_len } else { 0 };
@@ -251,16 +254,17 @@ impl Session {
         }
 
         // The engine must forward at least one token to have logits to sample from.
-        kv_len = kv_len.min(prompt.len() - 1);
+        let prefix_keep = kv_len.min(prompt.len() - 1);
 
         self.epoch = req.epoch;
         self.synced_turns = req.turn_count;
         self.head = req.head.to_vec();
         self.turns = turns;
-        self.kv_len = kv_len;
+        // A matching prefix can reach into the reply opener, which is not part of the turns.
+        self.kv_len = prefix_keep.min(prompt.len() - req.assistant_open.len());
         self.reply_open = false;
         self.live = true;
-        Ok(Prepared { prompt, prefix_keep: kv_len, notices })
+        Ok(Prepared { prompt, prefix_keep, notices })
     }
 
     /// Record the reply the engine produced for `prepared`.
@@ -321,15 +325,20 @@ impl Session {
 
     /// Evict the oldest turns until at most `keep_tokens` remain. Returns (turns, tokens) dropped.
     pub fn trim_to(&mut self, kv: &mut dyn KvStore, keep_tokens: usize) -> Result<(usize, usize)> {
-        let mut total = self.flat_len();
-        let last = self.turns.len().saturating_sub(1);
+        // Cut only where a user turn begins, so no reply is left without its question.
+        let total = self.flat_len();
         let (mut evict, mut dropped) = (0usize, 0usize);
-        while evict < last && (total > keep_tokens || self.turns[evict].assistant) {
-            total -= self.turns[evict].tokens.len();
-            dropped += self.turns[evict].tokens.len();
-            evict += 1;
+        let mut passed = 0usize;
+        for (i, turn) in self.turns.iter().enumerate() {
+            if i > 0 && !turn.assistant {
+                (evict, dropped) = (i, passed);
+                if total - passed <= keep_tokens {
+                    break;
+                }
+            }
+            passed += turn.tokens.len();
         }
-        if evict == 0 {
+        if evict == 0 || total <= keep_tokens {
             return Ok((0, 0));
         }
         let start = self.head.len();
@@ -633,7 +642,13 @@ mod tests {
         let (turns, tokens) = chat.session.trim_to(&mut chat.kv, before / 2).unwrap();
         assert!(turns >= 2 && tokens > 0);
         chat.check();
-        assert!(chat.session.flat_len() <= before / 2 + 100);
+        assert!(chat.session.flat_len() <= before / 2);
+        assert!(!chat.session.turns[0].assistant);
+        // Asking for less than the newest exchange keeps that exchange whole.
+        chat.session.trim_to(&mut chat.kv, 0).unwrap();
+        chat.check();
+        assert_eq!(chat.session.turns.len(), 2);
+        assert!(!chat.session.turns[0].assistant && chat.session.turns[1].assistant);
 
         // Round trip through disk; a snapshot of another size is not trusted.
         let json = serde_json::to_string(&chat.session).unwrap();
