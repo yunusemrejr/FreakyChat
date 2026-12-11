@@ -1123,6 +1123,13 @@ int32_t TransformerEngine::verify_or_sample_draft(
     uint64_t& rng_state,
     bool& accepted
 ) {
+    if (params.temperature <= 1e-4f) {
+        // Greedy: a draft stands when it is the argmax of the batched forward. The batch
+        // and the single-token path may round a near tie differently; both are valid.
+        const int32_t best = sample_logits_from(logits, params, recent_tokens, rng_state);
+        accepted = (best == draft_tok);
+        return best;
+    }
     build_sample_distribution(logits, params, recent_tokens);
 
     float p_draft = 0.0f;
@@ -1208,15 +1215,10 @@ int32_t TransformerEngine::generate(
     uint64_t rng = params.seed ? params.seed : static_cast<uint64_t>(t1.time_since_epoch().count());
     const int max_new = params.max_new_tokens > 0 ? params.max_new_tokens : 512;
 
-    // Batched matmul and single-token matvec need not round identically. Greedy
-    // uses the reference single-token path so even a near tie cannot be flipped.
-    const bool pld_enabled = params.temperature > 1e-4f;
     std::vector<int32_t> recent, history;
     recent.reserve(static_cast<size_t>(std::min(max_new, 512)));
-    if (pld_enabled) {
-        history.reserve(static_cast<size_t>(n_prompt) + std::min(max_new, 512));
-        history.assign(prompt_tokens, prompt_tokens + n_prompt);
-    }
+    history.reserve(static_cast<size_t>(n_prompt) + std::min(max_new, 512));
+    history.assign(prompt_tokens, prompt_tokens + n_prompt);
 
     auto is_stop_tok = [&](int32_t tok) -> bool {
         if (tok == info.eos_token_id) return true;
@@ -1256,7 +1258,7 @@ int32_t TransformerEngine::generate(
             return false;
         }
         recent.push_back(tok);
-        if (pld_enabled) history.push_back(tok);
+        history.push_back(tok);
         ++st.generated_tokens;
         if ((cb && cb(tok, phase, user_data) != 0) || cancelled(params.cancel_flag)) {
             st.stop_reason = FREAKY_STOP_ABORTED;
@@ -1281,8 +1283,7 @@ int32_t TransformerEngine::generate(
         }
         const int rem_new = max_new - st.generated_tokens;
         int32_t draft[PLD_MAX_K];
-        const int K = pld_enabled
-            ? find_ngram_draft(std::min({PLD_MAX_K, rem_new - 1, free_slots - 1}), draft) : 0;
+        const int K = find_ngram_draft(std::min({PLD_MAX_K, rem_new - 1, free_slots - 1}), draft);
 
         if (K >= 2) {
             int32_t batch[PLD_MAX_K + 1];
