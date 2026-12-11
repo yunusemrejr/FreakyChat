@@ -893,7 +893,7 @@ fn render_help_modal(f: &mut Frame, area: Rect, app: &AppState, pal: &Palette) {
     for (cmd, desc) in items {
         if 33 + desc.width() <= width {
             lines.push(Line::from(vec![
-                Span::styled(format!("  {cmd:<31}"), label_style),
+                Span::styled(format!("  {cmd:<33}"), label_style),
                 Span::styled(desc, text_style),
             ]));
         } else {

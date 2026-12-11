@@ -42,7 +42,7 @@ Measured directly on an AMD Ryzen 5 7530U (15W laptop chip, AVX2+FMA+F16C, no de
 
 ### Long sessions
 
-Nanbeige4.3-3B on the same laptop with a Windows VM running beside it, 512-token context, 40-token replies (`cargo test --release live_ -- --ignored --nocapture`):
+Nanbeige4.3-3B on the same laptop with a Windows VM running beside it, 512-token context, 40-token replies (`.yctools/live-test`):
 
 | Turn | Prompt | Tokens computed before the first reply token | Time to first token |
 | --- | --- | --- | --- |
@@ -53,6 +53,8 @@ Nanbeige4.3-3B on the same laptop with a Windows VM running beside it, 512-token
 | 10 | 444 tok | 27 | 1.6 s |
 
 Computing a prompt from scratch ran at about 18 tok/s in the same session (194 tokens in 10.9 s), so turn 10 would cost about 25 s without the cache.
+
+A prompt that does have to be computed in full goes through a tiled K-quant batch kernel: a cold 308-token prompt took 16.5–20.1 s with it and 20.9–25.9 s without, three interleaved runs each under the same load.
 
 ## Quick Start
 
@@ -92,7 +94,7 @@ cargo build --release
 
 # Or run a single headless prompt
 ./target/release/freakychat run basil-1b --prompt "Solve 3x^2 - 7x + 2 = 0." --no-think
-./target/release/freakychat run nanbeige-4.3-3b-q4 --prompt "Explain CPU cache locality." --no-think
+./target/release/freakychat run nanbeige-4.3-3b-q4 --prompt "Explain CPU cache locality." --no-think --threads 6
 ```
 
 ## Documentation
