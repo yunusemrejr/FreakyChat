@@ -26,6 +26,10 @@ struct Cli {
     #[arg(short, long)]
     model: Option<String>,
 
+    /// Resume the last saved chat and its model in the TUI
+    #[arg(short, long)]
+    resume: bool,
+
     /// Internal visual preview state (welcome | basil | nanbeige | models)
     #[arg(long, hide = true)]
     preview: Option<String>,
@@ -91,7 +95,7 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        None => tui::run_tui(cli.model, cli.preview),
+        None => tui::run_tui(cli.model, cli.preview, cli.resume),
         Some(Commands::List) => cmd_list(),
         Some(Commands::Search { query }) => cmd_search(&query),
         Some(Commands::Inspect { repo_id }) => cmd_inspect(&repo_id),
