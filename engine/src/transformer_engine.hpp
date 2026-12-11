@@ -55,8 +55,12 @@ struct KvCache {
     float dot_k(int layer, int pos, int kv_head, const float* q_head) const;
     void accum_v(int layer, int pos, int kv_head, float weight, float* out_head) const;
 
-    // Attention-sink + sliding-window compaction with exact RoPE position-shift correction
-    int compact(int sink_tokens, int keep_recent, int rope_dim, float rope_base, bool rope_norm);
+    // Keep the same layout and copy the retained prefix only when quantization matches.
+    KvCache resized(int ctx, FreakyKvQuant q) const;
+    size_t slot_bytes() const;
+    std::pair<const void*, const void*> layer_data(int layer) const;
+    std::pair<void*, void*> layer_data(int layer);
+    int remove_range(int start, int end, int rope_dim, float rope_base, bool rope_norm);
 };
 
 class TransformerEngine {
@@ -87,7 +91,6 @@ public:
     std::vector<TransformerLayer> layers;
 
     KvCache kv;
-    int total_compactions = 0;
 
     // Precomputed RoPE cos/sin tables [rope_table_ctx * (rope_dim / 2)]
     int rope_table_ctx = 0;
@@ -138,12 +141,6 @@ public:
     // Forward single token at `pos`, writing into KV cache and optionally computing `logits_buf`
     void forward_token(int32_t token_id, int pos, bool compute_logits, int* loop_phase_out = nullptr);
 
-    // Batched prefill for prompt tokens [0..n_tokens) starting at `start_pos`
-    void prefill_batch(const int32_t* tokens, int n_tokens, int start_pos, bool compute_last_logits);
-
-    // Batched forward writing [n_tokens, vocab_size] logits into `out_logits` (used by lossless PLD)
-    void prefill_batch_all_logits(const int32_t* tokens, int n_tokens, int start_pos, float* out_logits);
-
     int32_t generate(
         const int32_t* prompt_tokens,
         int32_t n_prompt,
@@ -154,14 +151,14 @@ public:
         FreakyGenStats* out_stats
     );
 
-    int compact_kv(int sink_tokens, int keep_recent);
-    bool resize_kv(int new_ctx, FreakyKvQuant new_quant);
+    int resize_kv(int new_ctx, FreakyKvQuant new_quant);
 
 private:
     void alloc_scratch();
     void build_rope_table(int ctx);
     void apply_rope_at(float* vec, int heads, int pos) const;
-    void prefill_batch_impl(const int32_t* tokens, int n_tokens, int start_pos, bool compute_last_logits, float* out_all_logits);
+    void prefill_batch_impl(const int32_t* tokens, int n_tokens, int start_pos, bool compute_last_logits,
+                            float* out_all_logits, const uint8_t* cancel_flag);
     void apply_repeat_penalty(float* logits, const FreakyGenParams& params, const std::vector<int32_t>& recent_tokens) const;
     void build_sample_distribution(float* logits, const FreakyGenParams& params, const std::vector<int32_t>& recent_tokens);
     int32_t sample_logits_from(float* logits, const FreakyGenParams& params, const std::vector<int32_t>& recent_tokens, uint64_t& rng_state);

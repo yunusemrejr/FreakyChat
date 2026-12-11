@@ -66,6 +66,7 @@ pub struct FreakyGenParams {
     pub basil_conf_thresh: f32,
     pub stop_tokens: [i32; 8],
     pub n_stop_tokens: i32,
+    pub cancel_flag: Option<&'static std::sync::atomic::AtomicU8>,
 }
 
 impl Default for FreakyGenParams {
@@ -82,6 +83,7 @@ impl Default for FreakyGenParams {
             basil_conf_thresh: 0.0,
             stop_tokens: [0; 8],
             n_stop_tokens: 0,
+            cancel_flag: None,
         }
     }
 }
@@ -98,7 +100,7 @@ pub struct FreakyGenStats {
     pub kv_capacity_tokens: i32,
     pub kv_compactions: i32,
     pub forward_passes: i32,
-    pub stopped_by_user: i32,
+    pub stop_reason: i32,
 }
 
 type TokenCb = extern "C" fn(token_id: i32, loop_phase: i32, user_data: *mut c_void) -> c_int;
@@ -148,7 +150,7 @@ unsafe extern "C" {
     fn freaky_kv_used(engine: *const FreakyEngineOpaque) -> i32;
     fn freaky_kv_capacity(engine: *const FreakyEngineOpaque) -> i32;
     fn freaky_kv_bytes(engine: *const FreakyEngineOpaque) -> u64;
-    fn freaky_kv_compact(engine: *mut FreakyEngineOpaque, sink_tokens: i32, keep_recent: i32) -> i32;
+    fn freaky_kv_remove_range(engine: *mut FreakyEngineOpaque, start: i32, end: i32) -> i32;
     fn freaky_kv_resize(engine: *mut FreakyEngineOpaque, new_ctx: i32, kv_quant: i32) -> i32;
 
     fn freaky_generate_ar(
@@ -430,7 +432,13 @@ impl Engine {
     }
 
     pub fn kv_compact(&mut self, sink_tokens: i32, keep_recent: i32) -> i32 {
-        unsafe { freaky_kv_compact(self.ptr, sink_tokens, keep_recent) }
+        let used = self.kv_used();
+        if self.info().is_diffusion {
+            return used;
+        }
+        let start = sink_tokens.clamp(0, used);
+        let end = used.saturating_sub(keep_recent).max(start);
+        unsafe { freaky_kv_remove_range(self.ptr, start, end) }
     }
 
     pub fn kv_resize(&mut self, new_ctx: i32, kv_quant: i32) -> i32 {

@@ -5,7 +5,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <numeric>
+#include <stdexcept>
 
 #if defined(_OPENMP)
 #include <omp.h>
@@ -14,6 +16,24 @@
 namespace freaky {
 
 namespace {
+
+size_t checked_mul(size_t a, size_t b) {
+    if (b != 0 && a > std::numeric_limits<size_t>::max() / b) {
+        throw std::overflow_error("Model buffer size overflow");
+    }
+    return a * b;
+}
+
+int checked_int(int64_t value) {
+    if (value < std::numeric_limits<int>::min() || value > std::numeric_limits<int>::max()) {
+        throw std::overflow_error("Model dimension exceeds integer range");
+    }
+    return static_cast<int>(value);
+}
+
+bool cancelled(const uint8_t* flag) {
+    return flag && __atomic_load_n(flag, __ATOMIC_RELAXED) != 0;
+}
 
 inline uint64_t xorshift64(uint64_t& state) {
     if (state == 0) state = 0x9E3779B97F4A7C15ULL;
@@ -67,33 +87,70 @@ inline void split_range_aligned(int total, int align, int tid, int nthr, int& r0
 // ============================================================================
 
 void KvCache::allocate(int layers, int ctx, int kv_heads, int hdim, FreakyKvQuant q) {
-    n_layers = layers;
-    max_ctx = ctx;
-    n_kv_heads = kv_heads;
-    head_dim = hdim;
-    kv_dim = kv_heads * hdim;
-    quant = q;
-    used = 0;
-
-    k_q8.clear();
-    v_q8.clear();
-    k_f16.clear();
-    v_f16.clear();
-
-    const size_t total_slots = static_cast<size_t>(n_layers) * static_cast<size_t>(max_ctx);
-    if (quant == FREAKY_KV_Q8_0) {
-        const size_t blocks_per_pos = static_cast<size_t>(kv_dim / 32);
-        k_q8.resize(total_slots * blocks_per_pos);
-        v_q8.resize(total_slots * blocks_per_pos);
-    } else {
-        k_f16.resize(total_slots * static_cast<size_t>(kv_dim));
-        v_f16.resize(total_slots * static_cast<size_t>(kv_dim));
+    if (layers <= 0 || ctx <= 0 || kv_heads <= 0 || hdim <= 0 ||
+        (q != FREAKY_KV_F16 && q != FREAKY_KV_Q8_0) || (q == FREAKY_KV_Q8_0 && hdim % 32 != 0)) {
+        throw std::invalid_argument("Invalid KV cache dimensions or quantization");
     }
+
+    KvCache next;
+    next.n_layers = layers;
+    next.max_ctx = ctx;
+    next.n_kv_heads = kv_heads;
+    next.head_dim = hdim;
+    next.kv_dim = checked_int(static_cast<int64_t>(kv_heads) * hdim);
+    next.quant = q;
+
+    const size_t total_slots = checked_mul(layers, ctx);
+    checked_mul(checked_mul(total_slots, next.slot_bytes()), 2);
+    if (q == FREAKY_KV_Q8_0) {
+        const size_t count = checked_mul(total_slots, next.kv_dim / 32);
+        next.k_q8.resize(count);
+        next.v_q8.resize(count);
+    } else {
+        const size_t count = checked_mul(total_slots, next.kv_dim);
+        next.k_f16.resize(count);
+        next.v_f16.resize(count);
+    }
+    *this = std::move(next);
+}
+
+size_t KvCache::slot_bytes() const {
+    return quant == FREAKY_KV_Q8_0
+        ? static_cast<size_t>(kv_dim / 32) * sizeof(BlockQ8_0)
+        : static_cast<size_t>(kv_dim) * sizeof(uint16_t);
 }
 
 uint64_t KvCache::bytes() const {
-    return static_cast<uint64_t>(k_q8.size() + v_q8.size()) * sizeof(BlockQ8_0)
-         + static_cast<uint64_t>(k_f16.size() + v_f16.size()) * sizeof(uint16_t);
+    return static_cast<uint64_t>(n_layers) * max_ctx * slot_bytes() * 2;
+}
+
+std::pair<const void*, const void*> KvCache::layer_data(int layer) const {
+    const size_t slot = static_cast<size_t>(layer) * max_ctx;
+    if (quant == FREAKY_KV_Q8_0) {
+        return {k_q8.data() + slot * (kv_dim / 32), v_q8.data() + slot * (kv_dim / 32)};
+    }
+    return {k_f16.data() + slot * kv_dim, v_f16.data() + slot * kv_dim};
+}
+
+std::pair<void*, void*> KvCache::layer_data(int layer) {
+    const auto [k, v] = std::as_const(*this).layer_data(layer);
+    return {const_cast<void*>(k), const_cast<void*>(v)};
+}
+
+KvCache KvCache::resized(int ctx, FreakyKvQuant q) const {
+    KvCache next;
+    next.allocate(n_layers, ctx, n_kv_heads, head_dim, q);
+    if (quant == q && used > 0) {
+        next.used = std::min(used, ctx);
+        const size_t len = next.used * slot_bytes();
+        for (int l = 0; l < n_layers; ++l) {
+            const auto [src_k, src_v] = layer_data(l);
+            const auto [dst_k, dst_v] = next.layer_data(l);
+            std::memcpy(dst_k, src_k, len);
+            std::memcpy(dst_v, src_v, len);
+        }
+    }
+    return next;
 }
 
 void KvCache::store(int layer, int pos, const float* k, const float* v) {
@@ -132,38 +189,60 @@ void KvCache::accum_v(int layer, int pos, int kv_head, float weight, float* out_
     }
 }
 
-int KvCache::compact(int sink_tokens, int keep_recent, int rope_dim, float rope_base, bool rope_norm) {
-    if (used > max_ctx) used = max_ctx;
-    if (used <= sink_tokens + keep_recent || keep_recent <= 0) {
-        return used;
+int KvCache::remove_range(int start, int end, int rope_dim, float rope_base, bool rope_norm) {
+    if (start < 0 || start > end || end > used) {
+        throw std::invalid_argument("Invalid KV removal range: expected 0 <= start <= end <= used");
     }
-    sink_tokens = std::max(0, std::min(sink_tokens, used));
-    const int src_start = used - keep_recent;
-    if (src_start <= sink_tokens) return used;
+    if (start == end) return used;
+    if (end == used) return used = start;
 
-    const int delta = -(src_start - sink_tokens); // Negative RoPE rotation shifts old pos -> new pos
-    std::vector<float> tmp_k(static_cast<size_t>(kv_dim));
+    const int delta = start - end;
+    const int tail = used - end;
+    const int half = rope_dim / 2;
+    std::vector<float> cos_delta(half), sin_delta(half);
+    for (int i = 0; i < half; ++i) {
+        const double angle = delta / std::pow(static_cast<double>(rope_base), 2.0 * i / rope_dim);
+        cos_delta[i] = static_cast<float>(std::cos(angle));
+        sin_delta[i] = static_cast<float>(std::sin(angle));
+    }
 
+    int threads = 1;
+#if defined(_OPENMP)
+    if (tail >= 32) threads = std::clamp(get_engine_threads(), 1, n_layers);
+#endif
+    std::vector<float> scratch(checked_mul(threads, kv_dim));
+    const size_t stride = slot_bytes();
+#if defined(_OPENMP)
+    #pragma omp parallel for schedule(static) num_threads(threads) if(threads > 1)
+#endif
     for (int l = 0; l < n_layers; ++l) {
-        const size_t lbase = static_cast<size_t>(l) * static_cast<size_t>(max_ctx);
-        for (int i = 0; i < keep_recent; ++i) {
-            const size_t src_slot = lbase + static_cast<size_t>(src_start + i);
-            const size_t dst_slot = lbase + static_cast<size_t>(sink_tokens + i);
+#if defined(_OPENMP)
+        float* tmp_k = scratch.data() + static_cast<size_t>(omp_get_thread_num()) * kv_dim;
+#else
+        float* tmp_k = scratch.data();
+#endif
+        const auto [k, v] = layer_data(l);
+        auto* keys = static_cast<uint8_t*>(k);
+        auto* values = static_cast<uint8_t*>(v);
+        for (int i = 0; i < tail; ++i) {
+            const auto* src = keys + static_cast<size_t>(end + i) * stride;
+            auto* dst = keys + static_cast<size_t>(start + i) * stride;
             if (quant == FREAKY_KV_Q8_0) {
-                const size_t nb = static_cast<size_t>(kv_dim / 32);
-                kv_dequantize_q8_0(k_q8.data() + src_slot * nb, tmp_k.data(), kv_dim);
-                apply_rope_single(tmp_k.data(), n_kv_heads, head_dim, rope_dim, delta, rope_base, rope_norm);
-                kv_quantize_q8_0(tmp_k.data(), k_q8.data() + dst_slot * nb, kv_dim);
-                std::memcpy(v_q8.data() + dst_slot * nb, v_q8.data() + src_slot * nb, nb * sizeof(BlockQ8_0));
+                kv_dequantize_q8_0(reinterpret_cast<const BlockQ8_0*>(src), tmp_k, kv_dim);
             } else {
-                dequantize_row(k_f16.data() + src_slot * kv_dim, GGML_TYPE_F16, tmp_k.data(), kv_dim);
-                apply_rope_single(tmp_k.data(), n_kv_heads, head_dim, rope_dim, delta, rope_base, rope_norm);
-                kv_quantize_f16(tmp_k.data(), k_f16.data() + dst_slot * kv_dim, kv_dim);
-                std::memcpy(v_f16.data() + dst_slot * kv_dim, v_f16.data() + src_slot * kv_dim, static_cast<size_t>(kv_dim) * sizeof(uint16_t));
+                dequantize_row(src, GGML_TYPE_F16, tmp_k, kv_dim);
+            }
+            apply_rope_cached(tmp_k, n_kv_heads, head_dim, rope_dim,
+                              cos_delta.data(), sin_delta.data(), rope_norm);
+            if (quant == FREAKY_KV_Q8_0) {
+                kv_quantize_q8_0(tmp_k, reinterpret_cast<BlockQ8_0*>(dst), kv_dim);
+            } else {
+                kv_quantize_f16(tmp_k, reinterpret_cast<uint16_t*>(dst), kv_dim);
             }
         }
+        std::memmove(values + start * stride, values + end * stride, tail * stride);
     }
-    used = sink_tokens + keep_recent;
+    used += delta;
     return used;
 }
 
@@ -173,9 +252,8 @@ int KvCache::compact(int sink_tokens, int keep_recent, int rope_dim, float rope_
 
 void TransformerEngine::build_rope_table(int ctx) {
     const int half = rope_dim / 2;
-    rope_table_ctx = ctx;
-    rope_cos_table.resize(static_cast<size_t>(ctx) * static_cast<size_t>(half));
-    rope_sin_table.resize(static_cast<size_t>(ctx) * static_cast<size_t>(half));
+    const size_t len = checked_mul(ctx, half);
+    std::vector<float> cos_table(len), sin_table(len);
 
     std::vector<float> inv_freq(static_cast<size_t>(half));
     for (int i = 0; i < half; ++i) {
@@ -183,14 +261,17 @@ void TransformerEngine::build_rope_table(int ctx) {
     }
     for (int pos = 0; pos < ctx; ++pos) {
         const float fpos = static_cast<float>(pos);
-        float* c_row = rope_cos_table.data() + static_cast<size_t>(pos) * half;
-        float* s_row = rope_sin_table.data() + static_cast<size_t>(pos) * half;
+        float* c_row = cos_table.data() + static_cast<size_t>(pos) * half;
+        float* s_row = sin_table.data() + static_cast<size_t>(pos) * half;
         for (int i = 0; i < half; ++i) {
             float ang = fpos * inv_freq[i];
             c_row[i] = std::cos(ang);
             s_row[i] = std::sin(ang);
         }
     }
+    rope_cos_table.swap(cos_table);
+    rope_sin_table.swap(sin_table);
+    rope_table_ctx = ctx;
 }
 
 void TransformerEngine::apply_rope_at(float* vec, int heads, int pos) const {
@@ -217,21 +298,20 @@ bool TransformerEngine::load(const std::string& path, int n_ctx, FreakyKvQuant k
 
     auto k = [&](const std::string& suffix) { return arch_str + "." + suffix; };
 
-    hidden_size   = static_cast<int>(gguf.get_int(k("embedding_length"), 0));
-    ffn_size      = static_cast<int>(gguf.get_int(k("feed_forward_length"), 0));
-    n_phys_layers = static_cast<int>(gguf.get_int(k("block_count"), 0));
-    n_heads       = static_cast<int>(gguf.get_int(k("attention.head_count"), 0));
-    n_kv_heads    = static_cast<int>(gguf.get_int(k("attention.head_count_kv"), n_heads));
-    head_dim      = static_cast<int>(gguf.get_int(k("attention.key_length"), n_heads > 0 ? hidden_size / n_heads : 0));
-    rope_dim      = static_cast<int>(gguf.get_int(k("rope.dimension_count"), head_dim));
+    hidden_size   = checked_int(gguf.get_int(k("embedding_length"), 0));
+    ffn_size      = checked_int(gguf.get_int(k("feed_forward_length"), 0));
+    n_phys_layers = checked_int(gguf.get_int(k("block_count"), 0));
+    n_heads       = checked_int(gguf.get_int(k("attention.head_count"), 0));
+    n_kv_heads    = checked_int(gguf.get_int(k("attention.head_count_kv"), n_heads));
+    head_dim      = checked_int(gguf.get_int(k("attention.key_length"), n_heads > 0 ? hidden_size / n_heads : 0));
+    rope_dim      = checked_int(gguf.get_int(k("rope.dimension_count"), head_dim));
     rms_eps       = static_cast<float>(gguf.get_float(k("attention.layer_norm_rms_epsilon"), 1e-5));
     rope_theta    = static_cast<float>(gguf.get_float(k("rope.freq_base"), 10000.0));
-    int max_ctx_model = static_cast<int>(gguf.get_int(k("context_length"), 4096));
+    const int max_ctx_model = checked_int(gguf.get_int(k("context_length"), 4096));
 
-    n_loops = static_cast<int>(gguf.get_int(k("num_loops"), 1));
-    if (n_loops < 1) n_loops = 1;
+    n_loops = std::max(1, checked_int(gguf.get_int(k("num_loops"), 1)));
     skip_loop_final_norm = gguf.get_bool(k("skip_loop_final_norm"), false);
-    n_logical_layers = n_phys_layers * n_loops;
+    n_logical_layers = checked_int(static_cast<int64_t>(n_phys_layers) * n_loops);
 
     tok_embd = gguf.find_tensor("token_embd.weight");
     lm_head  = gguf.find_tensor("output.weight");
@@ -240,16 +320,20 @@ bool TransformerEngine::load(const std::string& path, int n_ctx, FreakyKvQuant k
 
     if (!tok_embd || !lm_head || !out_norm_t || hidden_size <= 0 || ffn_size <= 0 ||
         n_phys_layers <= 0 || n_heads <= 0 || n_kv_heads <= 0 || head_dim <= 0 ||
-        (n_heads % n_kv_heads) != 0 || rope_dim <= 0 || rope_dim > head_dim ||
+        (n_heads % n_kv_heads) != 0 || rope_dim <= 0 || rope_dim > head_dim || rope_dim % 2 != 0 ||
         (hidden_size % 32) != 0 || (head_dim % 32) != 0 || (ffn_size % 32) != 0 ||
+        max_ctx_model < 256 || static_cast<int64_t>(n_heads) * head_dim > std::numeric_limits<int>::max() ||
         n_logical_layers > 512) {
         err = "GGUF invalid or unsupported model dimensions";
         return false;
     }
 
-    vocab_size = static_cast<int>(gguf.get_int(k("vocab_size"), tok_embd->dims.size() >= 2 ? tok_embd->dims[1] : 0));
-    if (vocab_size <= 0 && tok_embd->dims.size() >= 2) {
-        vocab_size = static_cast<int>(tok_embd->dims[1]);
+    const int64_t embedding_vocab = tok_embd->dims.size() >= 2 ? tok_embd->dims[1] : 0;
+    vocab_size = checked_int(gguf.get_int(k("vocab_size"), embedding_vocab));
+    if (vocab_size <= 0) vocab_size = checked_int(embedding_vocab);
+    if (vocab_size <= 0 || vocab_size > embedding_vocab) {
+        err = "GGUF invalid vocabulary size";
+        return false;
     }
 
     load_f32_vector(out_norm_t, output_norm);
@@ -335,7 +419,7 @@ void TransformerEngine::alloc_scratch() {
     gate_buf.resize(static_cast<size_t>(ffn_size));
     up_buf.resize(static_cast<size_t>(ffn_size));
     logits_buf.resize(static_cast<size_t>(vocab_size));
-    attn_scores_buf.resize(static_cast<size_t>(n_heads) * static_cast<size_t>(kv.max_ctx));
+    attn_scores_buf.resize(checked_mul(n_heads, kv.max_ctx));
 
     act_q8_buf.resize(static_cast<size_t>(hidden_size / 32));
     attn_q8_buf.resize(static_cast<size_t>(q_dim / 32));
@@ -360,7 +444,7 @@ void TransformerEngine::alloc_scratch() {
     if (hidden_size % 256 == 0) pf_XB_q8k.resize(static_cast<size_t>(PREFILL_CHUNK) * (hidden_size / 256));
     if (q_dim % 256 == 0)       pf_AO_q8k.resize(static_cast<size_t>(PREFILL_CHUNK) * (q_dim / 256));
     if (ffn_size % 256 == 0)    pf_G_q8k.resize(static_cast<size_t>(PREFILL_CHUNK) * (ffn_size / 256));
-    pf_attn_scores.resize(static_cast<size_t>(n_thr) * static_cast<size_t>(kv.max_ctx));
+    pf_attn_scores.resize(checked_mul(n_thr, kv.max_ctx));
 }
 
 // ============================================================================
@@ -611,22 +695,15 @@ void TransformerEngine::forward_token(int32_t token_id, int pos, bool compute_lo
 // Batched Prefill: Single Persistent OpenMP Region Per Chunk + Pre-Quantized X
 // ============================================================================
 
-void TransformerEngine::prefill_batch(const int32_t* tokens, int n_tokens, int start_pos, bool compute_last_logits) {
-    prefill_batch_impl(tokens, n_tokens, start_pos, compute_last_logits, nullptr);
-}
-
-void TransformerEngine::prefill_batch_all_logits(const int32_t* tokens, int n_tokens, int start_pos, float* out_logits) {
-    prefill_batch_impl(tokens, n_tokens, start_pos, false, out_logits);
-}
-
 void TransformerEngine::prefill_batch_impl(
     const int32_t* tokens,
     int n_tokens,
     int start_pos,
     bool compute_last_logits,
-    float* out_all_logits
+    float* out_all_logits,
+    const uint8_t* cancel_flag
 ) {
-    if (n_tokens <= 0) return;
+    if (n_tokens <= 0 || cancelled(cancel_flag)) return;
     if (n_tokens == 1) {
         forward_token(tokens[0], start_pos, compute_last_logits || (out_all_logits != nullptr));
         if (out_all_logits) {
@@ -655,7 +732,8 @@ void TransformerEngine::prefill_batch_impl(
 
     const size_t emb_stride = ggml_row_bytes(tok_embd->type, static_cast<size_t>(hidden_size));
 
-    for (int off = 0; off < n_tokens; off += PREFILL_CHUNK) {
+    for (int off = 0; off < n_tokens;) {
+        if (cancelled(cancel_flag)) return;
         const int B = std::min(PREFILL_CHUNK, n_tokens - off);
         const int base_pos = start_pos + off;
         const bool is_last_chunk = (off + B == n_tokens);
@@ -911,6 +989,7 @@ void TransformerEngine::prefill_batch_impl(
         }
 
         kv.used = std::min(kv.max_ctx, std::max(kv.used, base_pos + B));
+        off += B;
     }
 }
 
@@ -1034,10 +1113,8 @@ int32_t TransformerEngine::sample_logits_from(
     return sample_cand_buf.back().second;
 }
 
-// Exact lossless speculative verification for deterministic draft token `draft_tok` (q(d)=1):
-// - Greedy (temp <= 1e-4): accepts iff argmax == draft_tok.
-// - Sampled (temp > 1e-4): accepts with exact target probability p_target(draft_tok);
-//   on reject, samples from exact residual distribution norm(p_target \ {draft_tok}).
+// For a deterministic draft, accept with its target probability; otherwise
+// sample the residual distribution with that token removed.
 int32_t TransformerEngine::verify_or_sample_draft(
     float* logits,
     int32_t draft_tok,
@@ -1046,12 +1123,6 @@ int32_t TransformerEngine::verify_or_sample_draft(
     uint64_t& rng_state,
     bool& accepted
 ) {
-    if (params.temperature <= 1e-4f) {
-        int32_t best = sample_logits_from(logits, params, recent_tokens, rng_state);
-        accepted = (best == draft_tok);
-        return best;
-    }
-
     build_sample_distribution(logits, params, recent_tokens);
 
     float p_draft = 0.0f;
@@ -1088,24 +1159,22 @@ int32_t TransformerEngine::verify_or_sample_draft(
     return last_non_draft;
 }
 
-int TransformerEngine::compact_kv(int sink_tokens, int keep_recent) {
-    int before = kv.used;
-    int after = kv.compact(sink_tokens, keep_recent, rope_dim, rope_theta, rope_norm_interleaved);
-    if (after < before) total_compactions++;
-    return after;
-}
-
-bool TransformerEngine::resize_kv(int new_ctx, FreakyKvQuant new_quant) {
-    if (new_ctx < 256) new_ctx = 256;
-    if (new_ctx > info.max_context) new_ctx = info.max_context;
-    kv.allocate(n_logical_layers, new_ctx, n_kv_heads, head_dim, new_quant);
-    build_rope_table(new_ctx);
-    attn_scores_buf.resize(static_cast<size_t>(n_heads) * static_cast<size_t>(new_ctx));
-    pf_attn_scores.resize(static_cast<size_t>(std::max(1, get_engine_threads())) * static_cast<size_t>(new_ctx));
+int TransformerEngine::resize_kv(int new_ctx, FreakyKvQuant new_quant) {
+    if (new_ctx < 256 || new_ctx > info.max_context) {
+        throw std::invalid_argument("KV capacity must be between 256 and " + std::to_string(info.max_context));
+    }
+    if (new_ctx == kv.max_ctx && new_quant == kv.quant) return new_ctx;
+    auto next = kv.resized(new_ctx, new_quant);
+    std::vector<float> scores(checked_mul(n_heads, new_ctx));
+    std::vector<float> pf_scores(checked_mul(std::max(1, get_engine_threads()), new_ctx));
+    if (new_ctx > rope_table_ctx) build_rope_table(new_ctx);
+    kv = std::move(next);
+    attn_scores_buf.swap(scores);
+    pf_attn_scores.swap(pf_scores);
     info.active_context = new_ctx;
     info.kv_quant = new_quant;
     info.kv_cache_bytes = kv.bytes();
-    return true;
+    return new_ctx;
 }
 
 int32_t TransformerEngine::generate(
@@ -1117,59 +1186,37 @@ int32_t TransformerEngine::generate(
     void* user_data,
     FreakyGenStats* out_stats
 ) {
-    if (!prompt_tokens || n_prompt <= 0) return -1;
-
     FreakyGenStats st{};
     st.prompt_tokens = n_prompt;
     st.kv_capacity_tokens = kv.max_ctx;
+    st.stop_reason = FREAKY_STOP_MAX_TOKENS;
 
-    const int orig_keep = std::max(0, std::min(kv_prefix_keep, std::min(kv.used, n_prompt - 1)));
-    int keep = orig_keep;
+    const int keep = std::clamp(kv_prefix_keep, 0, std::min(kv.used, n_prompt - 1));
     kv.used = keep;
-
-    // Auto-compact if appending new prompt tokens would overflow KV capacity.
-    // Always preserve `prefill_ptr = prompt_tokens + orig_keep` and `new_tokens = n_prompt - orig_keep`
-    // so compaction never duplicates retained prefix tokens or writes past `kv.max_ctx`.
-    int new_tokens = n_prompt - orig_keep;
-    const int32_t* prefill_ptr = prompt_tokens + orig_keep;
-    if (keep + new_tokens + 4 >= kv.max_ctx) {
-        const int sink = std::min(64, kv.max_ctx / 4);
-        if (keep > sink + 64 && new_tokens + sink + 6 <= kv.max_ctx) {
-            const int max_room = kv.max_ctx - new_tokens - 5 - sink;
-            const int keep_rec = std::max(1, std::min(keep - sink, std::min(max_room, std::max(64, max_room / 2))));
-            const int before = keep;
-            keep = compact_kv(sink, keep_rec);
-            if (keep < before) st.kv_compactions++;
-        }
-        if (keep + new_tokens + 4 >= kv.max_ctx) {
-            kv.clear();
-            keep = 0;
-            st.kv_compactions++;
-            const int max_prefill = std::max(1, kv.max_ctx - 64);
-            if (n_prompt > max_prefill) {
-                prefill_ptr = prompt_tokens + (n_prompt - max_prefill);
-                new_tokens = max_prefill;
-            } else {
-                prefill_ptr = prompt_tokens;
-                new_tokens = n_prompt;
-            }
-        }
-    }
-
-    auto t0 = std::chrono::steady_clock::now();
-    prefill_batch(prefill_ptr, new_tokens, keep, true);
-    auto t1 = std::chrono::steady_clock::now();
+    const auto t0 = std::chrono::steady_clock::now();
+    prefill_batch_impl(prompt_tokens + keep, n_prompt - keep, keep, true, nullptr, params.cancel_flag);
+    const auto t1 = std::chrono::steady_clock::now();
     st.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    st.forward_passes += new_tokens;
+    st.forward_passes = kv.used - keep;
+    if (kv.used != n_prompt || cancelled(params.cancel_flag)) {
+        st.stop_reason = FREAKY_STOP_ABORTED;
+        st.kv_used_tokens = kv.used;
+        if (out_stats) *out_stats = st;
+        return 0;
+    }
 
     uint64_t rng = params.seed ? params.seed : static_cast<uint64_t>(t1.time_since_epoch().count());
     const int max_new = params.max_new_tokens > 0 ? params.max_new_tokens : 512;
 
-    std::vector<int32_t> recent;
+    // Batched matmul and single-token matvec need not round identically. Greedy
+    // uses the reference single-token path so even a near tie cannot be flipped.
+    const bool pld_enabled = params.temperature > 1e-4f;
+    std::vector<int32_t> recent, history;
     recent.reserve(static_cast<size_t>(std::min(max_new, 512)));
-    std::vector<int32_t> history;
-    history.reserve(static_cast<size_t>(n_prompt) + static_cast<size_t>(std::min(max_new, 512)));
-    history.assign(prompt_tokens, prompt_tokens + n_prompt);
+    if (pld_enabled) {
+        history.reserve(static_cast<size_t>(n_prompt) + std::min(max_new, 512));
+        history.assign(prompt_tokens, prompt_tokens + n_prompt);
+    }
 
     auto is_stop_tok = [&](int32_t tok) -> bool {
         if (tok == info.eos_token_id) return true;
@@ -1179,32 +1226,19 @@ int32_t TransformerEngine::generate(
         return false;
     };
 
-    // Lossless Prompt/History N-gram Speculative Decoding (PLD):
-    // - Greedy (temp <= 1e-4): bit-for-bit exact argmax match.
-    // - Sampled (temp > 1e-4): exact speculative rejection sampling (identical marginal distribution).
     constexpr int PLD_MAX_K = 4;
-    const bool pld_enabled = true;
-
     auto find_ngram_draft = [&](int max_k, int32_t out_draft[PLD_MAX_K]) -> int {
         if (max_k < 2) return 0;
-        const int H = static_cast<int>(history.size());
-        const int32_t last_tok = history[H - 1];
-        for (int n = 4; n >= 2; --n) {
+        const size_t H = history.size();
+        for (size_t n = 4; n >= 2; --n) {
             if (H < n + 2) continue;
-            const int tail_start = H - n;
-            for (int i = H - n - 2; i >= 0; --i) {
-                if (history[i + n - 1] != last_tok) continue;
-                bool match = true;
-                for (int m = n - 2; m >= 0; --m) {
-                    if (history[i + m] != history[tail_start + m]) {
-                        match = false;
-                        break;
-                    }
-                }
-                if (!match) continue;
-                const int avail = std::min(max_k, H - (i + n));
+            const auto suffix = history.end() - n;
+            for (size_t i = H - n - 1; i-- > 0;) {
+                if (history[i + n - 1] != history.back() ||
+                    !std::equal(suffix, history.end() - 1, history.begin() + i)) continue;
+                const size_t avail = std::min(static_cast<size_t>(max_k), H - (i + n));
                 int k = 0;
-                for (; k < avail; ++k) {
+                for (; static_cast<size_t>(k) < avail; ++k) {
                     const int32_t cand = history[i + n + k];
                     if (is_stop_tok(cand)) break;
                     out_draft[k] = cand;
@@ -1215,141 +1249,88 @@ int32_t TransformerEngine::generate(
         return 0;
     };
 
-    auto td0 = std::chrono::steady_clock::now();
+    const auto td0 = std::chrono::steady_clock::now();
+    auto emit = [&](int32_t tok, int phase) {
+        if (is_stop_tok(tok)) {
+            st.stop_reason = FREAKY_STOP_EOS;
+            return false;
+        }
+        recent.push_back(tok);
+        if (pld_enabled) history.push_back(tok);
+        ++st.generated_tokens;
+        if ((cb && cb(tok, phase, user_data) != 0) || cancelled(params.cancel_flag)) {
+            st.stop_reason = FREAKY_STOP_ABORTED;
+            return false;
+        }
+        return st.generated_tokens < max_new;
+    };
 
-    // Sample & emit the first token from prefill logits
+    const int loop_phase = n_loops > 1 ? 1 : 0;
     int32_t cur_tok = sample_logits_from(logits_buf.data(), params, recent, rng);
-    bool finished = false;
-    if (is_stop_tok(cur_tok)) {
-        finished = true;
-    } else {
-        recent.push_back(cur_tok);
-        history.push_back(cur_tok);
-        st.generated_tokens++;
-        if (cb) {
-            if (cb(cur_tok, n_loops > 1 ? 1 : 0, user_data) != 0) {
-                st.stopped_by_user = 1;
-                finished = true;
-            }
+    bool keep_decoding = emit(cur_tok, loop_phase);
+    while (keep_decoding) {
+        if (cancelled(params.cancel_flag)) {
+            st.stop_reason = FREAKY_STOP_ABORTED;
+            break;
         }
-        if (st.generated_tokens >= max_new) {
-            finished = true;
-        }
-    }
-
-    while (!finished && st.generated_tokens < max_new) {
-        // Dynamic mid-generation KV compaction if hitting ceiling!
-        if (kv.used >= kv.max_ctx - 2) {
-            const int sink = std::min(64, kv.max_ctx / 4);
-            const int max_keep = std::max(32, kv.used - sink - 32);
-            const int keep_rec = std::min(max_keep, std::max(64, (kv.max_ctx * 5) / 8));
-            const int before = kv.used;
-            int after = compact_kv(sink, keep_rec);
-            if (after < before || after < kv.max_ctx - 1) {
-                st.kv_compactions++;
-            }
-            if (kv.used >= kv.max_ctx) {
-                break;
-            }
-        }
-
         const int cur_pos = kv.used;
-        const int rem_new = max_new - st.generated_tokens;
-
-        int K = 0;
-        int32_t draft[PLD_MAX_K];
-        if (pld_enabled) {
-            const int max_k = std::min(PLD_MAX_K, std::min(rem_new - 1, kv.max_ctx - cur_pos - 2));
-            if (max_k >= 2) {
-                K = find_ngram_draft(max_k, draft);
-            }
+        const int free_slots = kv.max_ctx - cur_pos;
+        if (free_slots == 0) {
+            st.stop_reason = FREAKY_STOP_CONTEXT_FULL;
+            break;
         }
+        const int rem_new = max_new - st.generated_tokens;
+        int32_t draft[PLD_MAX_K];
+        const int K = pld_enabled
+            ? find_ngram_draft(std::min({PLD_MAX_K, rem_new - 1, free_slots - 1}), draft) : 0;
 
         if (K >= 2) {
-            const int B = K + 1;
-            int32_t batch_toks[PLD_MAX_K + 1];
-            batch_toks[0] = cur_tok;
-            for (int k = 0; k < K; ++k) batch_toks[k + 1] = draft[k];
-
-            const size_t need_logits = static_cast<size_t>(B) * static_cast<size_t>(vocab_size);
-            if (pld_logits_buf.size() < need_logits) {
-                pld_logits_buf.resize(static_cast<size_t>(PLD_MAX_K + 1) * static_cast<size_t>(vocab_size));
+            int32_t batch[PLD_MAX_K + 1];
+            batch[0] = cur_tok;
+            std::copy_n(draft, K, batch + 1);
+            pld_logits_buf.resize(checked_mul(PLD_MAX_K + 1, vocab_size));
+            if (cancelled(params.cancel_flag)) {
+                st.stop_reason = FREAKY_STOP_ABORTED;
+                break;
             }
+            prefill_batch_impl(batch, K + 1, cur_pos, false, pld_logits_buf.data(), params.cancel_flag);
+            if (kv.used == cur_pos) {
+                st.stop_reason = FREAKY_STOP_ABORTED;
+                break;
+            }
+            ++st.forward_passes;
 
-            prefill_batch_all_logits(batch_toks, B, cur_pos, pld_logits_buf.data());
-            st.forward_passes++;
-
-            // Verify sequentially: guaranteed to advance >= 1 token and up to K + 1 tokens!
+            // The current token was emitted before the batch. Publish each draft slot
+            // only after its token has also been accepted and emitted.
+            kv.used = cur_pos + 1;
             for (int j = 0; j <= K; ++j) {
-                float* lv = pld_logits_buf.data() + static_cast<size_t>(j) * static_cast<size_t>(vocab_size);
-                bool draft_accepted = false;
-                const int32_t t_next = (j < K)
-                    ? verify_or_sample_draft(lv, draft[j], params, recent, rng, draft_accepted)
-                    : sample_logits_from(lv, params, recent, rng);
-
-                if (is_stop_tok(t_next)) {
-                    kv.used = cur_pos + j + 1;
-                    finished = true;
+                if (cancelled(params.cancel_flag)) {
+                    st.stop_reason = FREAKY_STOP_ABORTED;
+                    keep_decoding = false;
                     break;
                 }
-
-                recent.push_back(t_next);
-                history.push_back(t_next);
-                st.generated_tokens++;
-                if (cb) {
-                    if (cb(t_next, n_loops > 1 ? 1 : 0, user_data) != 0) {
-                        st.stopped_by_user = 1;
-                        kv.used = cur_pos + j + 1;
-                        finished = true;
-                        break;
-                    }
-                }
-                if (st.generated_tokens >= max_new) {
-                    kv.used = cur_pos + j + 1;
-                    finished = true;
-                    break;
-                }
-
-                if (j < K) {
-                    if (draft_accepted) {
-                        continue; // Accepted draft[j], proceed to verify_logits[j + 1]
-                    }
-                    // First mismatch/rejection at j: roll back KV to keep cur_pos..cur_pos+j
-                    kv.used = cur_pos + j + 1;
-                    cur_tok = t_next;
-                    break;
-                } else {
-                    // All K drafts accepted + bonus token t_next; KV already holds cur_pos..cur_pos+K
-                    kv.used = cur_pos + K + 1;
-                    cur_tok = t_next;
-                }
+                float* logits = pld_logits_buf.data() + static_cast<size_t>(j) * vocab_size;
+                bool accepted = false;
+                cur_tok = j < K ? verify_or_sample_draft(logits, draft[j], params, recent, rng, accepted)
+                                : sample_logits_from(logits, params, recent, rng);
+                keep_decoding = emit(cur_tok, loop_phase);
+                if (accepted) ++kv.used;
+                if (!keep_decoding || !accepted) break;
             }
         } else {
-            int lp = 0;
-            forward_token(cur_tok, cur_pos, true, &lp);
-            st.forward_passes++;
-
-            const int32_t t_next = sample_logits_from(logits_buf.data(), params, recent, rng);
-            if (is_stop_tok(t_next)) {
-                finished = true;
+            if (cancelled(params.cancel_flag)) {
+                st.stop_reason = FREAKY_STOP_ABORTED;
                 break;
             }
-
-            recent.push_back(t_next);
-            history.push_back(t_next);
-            st.generated_tokens++;
-            if (cb) {
-                if (cb(t_next, lp, user_data) != 0) {
-                    st.stopped_by_user = 1;
-                    finished = true;
-                    break;
-                }
-            }
-            if (st.generated_tokens >= max_new) {
-                finished = true;
+            int phase = 0;
+            forward_token(cur_tok, cur_pos, true, &phase);
+            ++st.forward_passes;
+            if (cancelled(params.cancel_flag)) {
+                st.stop_reason = FREAKY_STOP_ABORTED;
                 break;
             }
-            cur_tok = t_next;
+            cur_tok = sample_logits_from(logits_buf.data(), params, recent, rng);
+            keep_decoding = emit(cur_tok, phase);
         }
     }
 

@@ -808,6 +808,7 @@ fn submit_user_message(app: &mut AppState, text: String, cmd_tx: &Sender<WorkerC
         basil_conf_thresh: 0.0,
         stop_tokens: [0; 8],
         n_stop_tokens: 0,
+        cancel_flag: None,
     };
 
     app.is_generating = true;
