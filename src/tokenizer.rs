@@ -371,10 +371,25 @@ struct HfAddedToken {
 
 impl FreakyTokenizer {
     fn pretok_regex() -> Regex {
-        // Unicode-aware GPT-4 / Qwen / Basil pre-tokenizer pattern (without lookahead; handled cleanly)
+        // Default for byte-level models without a recognized split pattern.
         Regex::new(
             r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+"
         ).unwrap()
+    }
+
+    fn hf_pretok_regex(pre: &serde_json::Value) -> Regex {
+        // Match the known mathcode split exactly. Never compile arbitrary model-provided regexes.
+        // The whitespace lookahead is implemented by encode_byte_bpe.
+        const MATHCODE: &str = concat!(
+            r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|",
+            r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|",
+            r"\p{N}| ?[^\s\p{L}\p{N}]+|[^\S\r\n]*[\r\n]+|\s+(?!\S)|\s+"
+        );
+        if pre.pointer("/pretokenizers/0/pattern/Regex").and_then(|v| v.as_str()) == Some(MATHCODE) {
+            Regex::new(&MATHCODE.replace(r"\s+(?!\S)|", "")).unwrap()
+        } else {
+            Self::pretok_regex()
+        }
     }
 
     pub fn from_gguf_json(json_str: &str) -> Result<Self> {
@@ -567,7 +582,7 @@ impl FreakyTokenizer {
             chat_template,
             byte_to_char,
             char_to_byte,
-            split_re: Self::pretok_regex(),
+            split_re: Self::hf_pretok_regex(&parsed.pre_tokenizer),
         })
     }
 
@@ -954,6 +969,15 @@ impl FreakyTokenizer {
             .iter().filter_map(|name| self.token_id(name)).collect()
     }
 
+    pub fn chat_for_model(&self, arch: &str, system: Option<&str>) -> Result<ChatFormat> {
+        const DIRECT: &str = "Follow the user's instructions exactly. Match the requested language and format without extra text or formatting.";
+        if system.is_none() && arch == "nanbeige" {
+            // A custom template may not support a system role.
+            return self.compile_chat_with_system(Some(DIRECT)).or_else(|_| self.compile_chat());
+        }
+        self.compile_chat_with_system(system)
+    }
+
     pub fn compile_chat(&self) -> Result<ChatFormat> {
         self.compile_chat_with_system(None)
     }
@@ -1169,6 +1193,19 @@ mod tests {
     }
 
     #[test]
+    fn model_defaults_respect_explicit_system_prompts_and_native_templates() {
+        let tok = byte_tokenizer(TEST_CHAT);
+        let native = tok.compile_chat().unwrap().head;
+        for arch in ["basil_duodit", "llama", "nanbeige"] {
+            let default = tok.chat_for_model(arch, None).unwrap();
+            assert_eq!(default.head == native, arch != "nanbeige");
+            let explicit = tok.chat_for_model(arch, Some("Speak Turkish.")).unwrap();
+            assert_eq!(explicit.head, tok.compile_chat_with_system(Some("Speak Turkish.")).unwrap().head);
+            assert!(tok.chat_for_model(arch, Some(" ")).is_err());
+        }
+    }
+
+    #[test]
     fn explicit_system_prompt_is_separate_from_the_user_turn() {
         let tok = byte_tokenizer(TEST_CHAT);
         let system = "Reply in one word.";
@@ -1192,6 +1229,11 @@ mod tests {
         let nanbeige = FreakyTokenizer::from_gguf_json(&engine.export_gguf_tokenizer_json().unwrap()).unwrap();
         drop(engine);
         let basil = FreakyTokenizer::from_hf_tokenizer_json(&root.join("Rhine-AI__basil-1b/tokenizer/tokenizer.json")).unwrap();
+        // Golden IDs from the bundled tokenizer.json via Hugging Face tokenizers.
+        assert_eq!(basil.encode_plain("can't use getHTTPResponse()!\n  Next123"),
+                   [49311, 1007, 1341, 14158, 4785, 658, 19, 217, 239, 12984, 35, 36, 37]);
+        assert_eq!(basil.encode_plain("İstanbul'da 3.14\nprint('OK')\n"),
+                   [147, 127, 49165, 6513, 83, 239, 37, 32, 35, 38, 217, 2605, 1449, 10142, 1592, 217]);
         let turns = [ChatTurn { role: "user".into(), content: "Name one fruit.".into() },
             ChatTurn { role: "assistant".into(), content: "Pear".into() },
             ChatTurn { role: "user".into(), content: "What color is it?".into() }];

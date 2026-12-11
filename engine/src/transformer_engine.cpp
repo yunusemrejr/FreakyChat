@@ -336,6 +336,11 @@ bool TransformerEngine::load(const std::string& path, int n_ctx, FreakyKvQuant k
         return false;
     }
 
+    // GGUF token type 5 is vocabulary padding, never a valid answer.
+    unused_tokens.clear();
+    for (int i = 0; i < vocab_size && static_cast<size_t>(i) < gguf.tok_types.size(); ++i) {
+        if (gguf.tok_types[i] == 5) unused_tokens.push_back(i);
+    }
     load_f32_vector(out_norm_t, output_norm);
 
     layers.resize(static_cast<size_t>(n_phys_layers));
@@ -825,6 +830,10 @@ void TransformerEngine::prefill_batch_impl(
                     #pragma omp barrier
 #endif
 
+                    // Earlier prefill chunks need only the final layer's K/V.
+                    // Draft verification and the last prompt chunk need logits.
+                    if (!out_all_logits && !is_last_chunk && logical_l + 1 == n_logical_layers) continue;
+
                     // Parallel 2-pass fast-exp causal GQA attention across (b, h)
                     const int total_bh = B * n_heads;
                     int bh0, bh1;
@@ -1020,6 +1029,41 @@ void TransformerEngine::apply_repeat_penalty(
     }
 }
 
+void select_top_k(const float* logits, int count, int k, std::vector<std::pair<float, int32_t>>& out) {
+    out.clear();
+    k = std::min(k, count);
+    if (k <= 0) return;
+    const auto better = [](const auto& a, const auto& b) {
+        return a.first > b.first || (a.first == b.first && a.second < b.second);
+    };
+    // The heap root is the worst retained candidate. A tie with a later ID
+    // cannot displace it. Avoid materializing the entire vocabulary per token.
+    out.reserve(k);
+    for (int i = 0; i < k; ++i) out.emplace_back(logits[i], i);
+    std::make_heap(out.begin(), out.end(), better);
+    auto consider = [&](int i) {
+        if (logits[i] <= out.front().first) return;
+        std::pop_heap(out.begin(), out.end(), better);
+        out.back() = {logits[i], i};
+        std::push_heap(out.begin(), out.end(), better);
+    };
+    int i = k;
+#if defined(__AVX2__)
+    for (; i <= count - 8; i += 8) {
+        // Most groups have no contenders. Recheck surviving lanes because
+        // the threshold can rise as earlier lanes are inserted.
+        const auto threshold = _mm256_set1_ps(out.front().first);
+        int mask = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(logits + i), threshold, _CMP_GT_OQ));
+        while (mask) {
+            consider(i + __builtin_ctz(mask));
+            mask &= mask - 1;
+        }
+    }
+#endif
+    for (; i < count; ++i) consider(i);
+    std::sort_heap(out.begin(), out.end(), better);
+}
+
 void TransformerEngine::build_sample_distribution(
     float* logits,
     const FreakyGenParams& params,
@@ -1032,14 +1076,7 @@ void TransformerEngine::build_sample_distribution(
     sample_cand_buf.clear();
 
     if (params.top_k > 0 && params.top_k < vocab_size) {
-        const int k = params.top_k;
-        sample_cand_buf.reserve(static_cast<size_t>(vocab_size));
-        for (int32_t i = 0; i < vocab_size; ++i) {
-            sample_cand_buf.emplace_back(lv[i], i);
-        }
-        std::partial_sort(sample_cand_buf.begin(), sample_cand_buf.begin() + k, sample_cand_buf.end(),
-                          [](const auto& a, const auto& b) { return a.first > b.first; });
-        sample_cand_buf.resize(static_cast<size_t>(k));
+        select_top_k(lv, vocab_size, params.top_k, sample_cand_buf);
     } else {
         // top_k <= 0: allow full vocab for top_p sampling without forcing k=64
         float mx = lv[0];
@@ -1087,6 +1124,7 @@ int32_t TransformerEngine::sample_logits_from(
     const std::vector<int32_t>& recent_tokens,
     uint64_t& rng_state
 ) {
+    for (int32_t id : unused_tokens) logits[id] = -std::numeric_limits<float>::infinity();
     // Fast O(V) greedy path when temperature <= 0 (zero allocation, zero sorting!)
     if (params.temperature <= 1e-4f) {
         apply_repeat_penalty(logits, params, recent_tokens);
@@ -1111,59 +1149,6 @@ int32_t TransformerEngine::sample_logits_from(
         if (r <= acc) return c.second;
     }
     return sample_cand_buf.back().second;
-}
-
-// For a deterministic draft, accept with its target probability; otherwise
-// sample the residual distribution with that token removed.
-int32_t TransformerEngine::verify_or_sample_draft(
-    float* logits,
-    int32_t draft_tok,
-    const FreakyGenParams& params,
-    const std::vector<int32_t>& recent_tokens,
-    uint64_t& rng_state,
-    bool& accepted
-) {
-    if (params.temperature <= 1e-4f) {
-        // Greedy: a draft stands when it is the argmax of the batched forward. The batch
-        // and the single-token path may round a near tie differently; both are valid.
-        const int32_t best = sample_logits_from(logits, params, recent_tokens, rng_state);
-        accepted = (best == draft_tok);
-        return best;
-    }
-    build_sample_distribution(logits, params, recent_tokens);
-
-    float p_draft = 0.0f;
-    size_t draft_idx = sample_cand_buf.size();
-    for (size_t i = 0; i < sample_cand_buf.size(); ++i) {
-        if (sample_cand_buf[i].second == draft_tok) {
-            p_draft = sample_cand_buf[i].first;
-            draft_idx = i;
-            break;
-        }
-    }
-
-    const float u = rng_uniform(rng_state);
-    if (u < p_draft) {
-        accepted = true;
-        return draft_tok;
-    }
-
-    accepted = false;
-    const float rem_mass = std::max(0.0f, 1.0f - p_draft);
-    if (rem_mass <= 1e-7f || (sample_cand_buf.size() == 1 && draft_idx == 0)) {
-        accepted = true;
-        return draft_tok;
-    }
-    float r = rng_uniform(rng_state) * rem_mass;
-    float acc = 0.0f;
-    int32_t last_non_draft = sample_cand_buf[0].second;
-    for (size_t i = 0; i < sample_cand_buf.size(); ++i) {
-        if (i == draft_idx) continue;
-        last_non_draft = sample_cand_buf[i].second;
-        acc += sample_cand_buf[i].first;
-        if (r <= acc) return sample_cand_buf[i].second;
-    }
-    return last_non_draft;
 }
 
 int TransformerEngine::resize_kv(int new_ctx, FreakyKvQuant new_quant) {
@@ -1229,17 +1214,20 @@ int32_t TransformerEngine::generate(
         return false;
     };
 
-    constexpr int PLD_MAX_K = 4;
+    constexpr int PLD_MAX_K = 8;
     auto find_ngram_draft = [&](int max_k, int32_t out_draft[PLD_MAX_K]) -> int {
         if (max_k < 2) return 0;
         const size_t H = history.size();
-        for (size_t n = 4; n >= 2; --n) {
+        // A long exact match often continues verbatim. Keep short matches
+        // cheap so common punctuation does not trigger a large wasted batch.
+        for (size_t n = 6; n >= 2; --n) {
             if (H < n + 2) continue;
             const auto suffix = history.end() - n;
             for (size_t i = H - n - 1; i-- > 0;) {
                 if (history[i + n - 1] != history.back() ||
                     !std::equal(suffix, history.end() - 1, history.begin() + i)) continue;
-                const size_t avail = std::min(static_cast<size_t>(max_k), H - (i + n));
+                const size_t cap = n >= 6 ? PLD_MAX_K : 4;
+                const size_t avail = std::min({cap, static_cast<size_t>(max_k), H - (i + n)});
                 int k = 0;
                 for (; static_cast<size_t>(k) < avail; ++k) {
                     const int32_t cand = history[i + n + k];
@@ -1290,7 +1278,8 @@ int32_t TransformerEngine::generate(
             int32_t batch[PLD_MAX_K + 1];
             batch[0] = cur_tok;
             std::copy_n(draft, K, batch + 1);
-            pld_logits_buf.resize(checked_mul(PLD_MAX_K + 1, vocab_size));
+            const auto need = checked_mul(K + 1, vocab_size);
+            if (pld_logits_buf.size() < need) pld_logits_buf.resize(need);
             if (cancelled(params.cancel_flag)) {
                 st.stop_reason = FREAKY_STOP_ABORTED;
                 break;
@@ -1312,9 +1301,10 @@ int32_t TransformerEngine::generate(
                     break;
                 }
                 float* logits = pld_logits_buf.data() + static_cast<size_t>(j) * vocab_size;
-                bool accepted = false;
-                cur_tok = j < K ? verify_or_sample_draft(logits, draft[j], params, recent, rng, accepted)
-                                : sample_logits_from(logits, params, recent, rng);
+                // Draw exactly once from the target. A matching draft lets us
+                // reuse the next row, a mismatch discards the speculative suffix.
+                cur_tok = sample_logits_from(logits, params, recent, rng);
+                const bool accepted = j < K && cur_tok == draft[j];
                 keep_decoding = emit(cur_tok, loop_phase);
                 if (accepted) ++kv.used;
                 if (!keep_decoding || !accepted) break;

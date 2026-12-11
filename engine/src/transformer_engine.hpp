@@ -63,6 +63,9 @@ struct KvCache {
     int remove_range(int start, int end, int rope_dim, float rope_base, bool rope_norm);
 };
 
+// Select the highest logits in descending order, breaking ties by token ID.
+void select_top_k(const float* logits, int count, int k, std::vector<std::pair<float, int32_t>>& out);
+
 class TransformerEngine {
 public:
     static constexpr int PREFILL_CHUNK = 32;
@@ -132,7 +135,8 @@ public:
     std::vector<BlockQ8_K>  pf_G_q8k;
     std::vector<float> pf_attn_scores; // [n_threads * kv.max_ctx]
 
-    // Reusable sampling buffer & PLD verify logits scratch [<=5 * vocab_size]
+    // Reusable sampling and prompt-lookup verification scratch.
+    std::vector<int32_t> unused_tokens;
     std::vector<std::pair<float, int32_t>> sample_cand_buf;
     std::vector<float> pld_logits_buf;
 
@@ -162,7 +166,6 @@ private:
     void apply_repeat_penalty(float* logits, const FreakyGenParams& params, const std::vector<int32_t>& recent_tokens) const;
     void build_sample_distribution(float* logits, const FreakyGenParams& params, const std::vector<int32_t>& recent_tokens);
     int32_t sample_logits_from(float* logits, const FreakyGenParams& params, const std::vector<int32_t>& recent_tokens, uint64_t& rng_state);
-    int32_t verify_or_sample_draft(float* logits, int32_t draft_tok, const FreakyGenParams& params, const std::vector<int32_t>& recent_tokens, uint64_t& rng_state, bool& accepted);
 };
 
 } // namespace freaky

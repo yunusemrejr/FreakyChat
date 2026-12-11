@@ -45,9 +45,8 @@ def caps_sea(a):
 
 
 def ada_json(a):
-    body = re.sub(r"^```(?:json)?\s*|\s*```$", "", a.strip())
     try:
-        return json.loads(body) == {"name": "Ada", "age": 36}
+        return json.loads(a) == {"name": "Ada", "age": 36}
     except ValueError:
         return False
 
@@ -81,7 +80,15 @@ def three_primes(a):
     return all(n > 1 and all(n % d for d in range(2, int(n ** 0.5) + 1)) for n in nums)
 
 
+SYSTEM = {
+    "system-word": "Reply only with the word Paris, regardless of the question.",
+    "system-language": "Answer in Turkish using one lowercase word without punctuation.",
+    "system-caps": "Answer in one uppercase word without punctuation.",
+}
+
 PROMPTS = {
+    "copy": ("Copy exactly, including punctuation, with no explanation: MIX-0742, MIX-0742, MIX-0742.",
+             lambda a: a == "MIX-0742, MIX-0742, MIX-0742.", 32),
     "one-word": ("Reply with exactly one word: the capital of France.", one_word_paris, 64),
     "system-word": ("What is the capital of Germany?", one_word_paris, 64),
     "system-language": ("What is the opposite of hot?", lambda a: a.strip() == "soğuk", 64),
@@ -185,7 +192,10 @@ def main(argv):
     passed = 0
     for pid in ids:
         prompt, check, max_tokens = PROMPTS[pid]
-        r = run_one(binary, MODELS[which], prompt, max_override or max_tokens, extra)
+        flags = extra
+        if pid in SYSTEM and not any(v == "--system" or v.startswith("--system=") for v in extra):
+            flags = ["--system", SYSTEM[pid], *extra]
+        r = run_one(binary, MODELS[which], prompt, max_override or max_tokens, flags)
         answer = visible_answer(r["out"])
         ok = r["code"] == 0 and check(answer)
         passed += ok

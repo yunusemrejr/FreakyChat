@@ -478,7 +478,7 @@ impl Worker {
                     info: info.clone(),
                     display_name: model.display_name.clone(),
                 });
-                let chat_format = match tokenizer.compile_chat() {
+                let chat_format = match tokenizer.chat_for_model(&info.arch_name, None) {
                     Ok(format) => Some(format),
                     Err(_) => {
                         self.send(WorkerEvent::Info(TEMPLATE_FALLBACK.into()));

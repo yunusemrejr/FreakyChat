@@ -361,7 +361,7 @@ fn cmd_run(
         role: "user".into(),
         content: prompt.to_string(),
     }];
-    let format = match tok.compile_chat_with_system(system) {
+    let format = match tok.chat_for_model(&info.arch_name, system) {
         Ok(format) => Some(format),
         Err(e) if system.is_some() => return Err(e.context("Could not apply the system prompt")),
         Err(_) => {

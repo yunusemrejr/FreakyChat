@@ -938,9 +938,6 @@ void BasilEngine::ensure_workspace(int seq, int n_threads, int min_rope_pos, int
 
     if (static_cast<int>(ws_sample_cands.size()) < nt) {
         ws_sample_cands.resize(static_cast<size_t>(nt));
-        for (auto& v : ws_sample_cands) {
-            if (v.capacity() < 1024) v.reserve(1024);
-        }
     }
 }
 
@@ -1148,6 +1145,9 @@ void BasilEngine::run_backbone(
             #pragma omp barrier
 #endif
 
+            // Clean prefill only consumes K/V. Nothing reads the last layer's output.
+            if (collect_kv && step_idx + 1 == n_steps) break;
+
             // 4. Parallel 2-pass fast-exp AVX2 attention over [0..past_len) + [0..seq)
             for (int sh = sh0; sh < sh1; ++sh) {
                 const int s = sh / n_heads;
@@ -1323,17 +1323,14 @@ void BasilEngine::run_backbone(
 // ============================================================================
 // Block-diffusion generation. The decode loop follows the reference samplers of
 // Rhine-AI-Lab/basil (src/basil_infer/samplers.py): stepwise and gated_of. The
-// reference verifies all draft nodes in one batched GPU pass. A CPU pass costs
-// time in proportion to its rows, so the nodes run one after another and
-// evaluation stops at the first rejected draft; the nodes that run are exactly
-// the ones the reference would use.
+// CPU batches use fewer speculative rows when the draft is uncertain. Each
+// row still has to pass the token and confidence checks before it is emitted.
 // ============================================================================
 
 namespace {
 
 // DECODE_PRESETS of the reference sampler.
 struct BasilDecodePreset {
-    int k_min;         // fewest drafts verified per iteration
     int k_max;         // most drafts verified per iteration (0: stepwise)
     float tau_of;      // entropy bound for accepting a draft
     float max_gap;     // confidence gap bound for accepting a draft
@@ -1343,10 +1340,10 @@ struct BasilDecodePreset {
     int max_free;      // most unverified commits per pass
 };
 
-constexpr int kMaxDrafts = 11;
-constexpr BasilDecodePreset kPresetStepwise      = {0, 0, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0};
-constexpr BasilDecodePreset kPresetGatedOf       = {2, 5, 0.80f, 0.25f, 1.20f, 0.15f, 0.15f, 6};
-constexpr BasilDecodePreset kPresetGatedOfNoFree = {2, 5, 0.80f, 0.25f, 1.20f, 0.0f, 0.0f, 0};
+constexpr int kMaxDrafts = kMaxBatchNodes - 1;
+constexpr BasilDecodePreset kPresetStepwise      = {0, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0};
+constexpr BasilDecodePreset kPresetGatedOf       = {5, 0.80f, 0.25f, 1.20f, 0.15f, 0.15f, 6};
+constexpr BasilDecodePreset kPresetGatedOfNoFree = {5, 0.80f, 0.25f, 1.20f, 0.0f, 0.0f, 0};
 
 } // namespace
 
@@ -1394,8 +1391,11 @@ int32_t BasilEngine::generate(
     const int n_threads = get_engine_threads();
     ensure_workspace(std::max(p_len, block_size), n_threads, std::max(x0_kv.max_ctx, p_len + budget + block_size));
 
-    uint64_t rng = params.seed ? params.seed
-                 : static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+    // Greedy diffusion still draws the initial block and loop noise. Make retries
+    // reproducible while leaving temperature sampling stochastic unless seeded.
+    const bool use_sampling = params.temperature > 1e-4f;
+    uint64_t rng = params.seed;
+    if (!rng) rng = use_sampling ? static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) : 42ULL;
 
     const size_t emb_stride = ggml_row_bytes(tok_embeddings.type, static_cast<size_t>(dim));
     const int nb_dim = dim / 32;
@@ -1452,7 +1452,6 @@ int32_t BasilEngine::generate(
 
     auto td0 = std::chrono::steady_clock::now();
     const int n_gen_blocks = (budget + block_size - 1) / block_size;
-    const bool use_sampling = (params.temperature > 1e-4f);
     const float inv_t = use_sampling ? (1.0f / params.temperature) : 1.0f;
     const float top_p = (params.top_p > 0.0f && params.top_p <= 1.0f) ? params.top_p : 0.95f;
     const bool use_rep_pen = (params.repeat_penalty > 1.0f);
@@ -1661,32 +1660,14 @@ int32_t BasilEngine::generate(
                 if (use_sampling) {
                     cands.clear();
                     const float sc_cut = mx - 18.0f * params.temperature;
-                    int32_t sv = 0;
-#if defined(__AVX2__)
-                    {
-                        const __m256 vscut = _mm256_set1_ps(sc_cut);
-                        for (; sv + 8 <= vocab_size; sv += 8) {
-                            int mask = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(lv + sv), vscut, _CMP_GE_OQ));
-                            while (mask) {
-                                int lane = __builtin_ctz(mask);
-                                cands.emplace_back(lv[sv + lane], sv + lane);
-                                mask &= mask - 1;
-                            }
-                        }
-                    }
-#endif
-                    for (; sv < vocab_size; ++sv) {
-                        if (lv[sv] >= sc_cut) cands.emplace_back(lv[sv], sv);
-                    }
-                    if (cands.empty()) {
-                        cands.emplace_back(mx, best);
-                    }
-
-                    if (params.top_k > 0 && static_cast<int>(cands.size()) > params.top_k) {
-                        std::partial_sort(cands.begin(), cands.begin() + params.top_k, cands.end(),
-                                          [](const auto& a, const auto& c) { return a.first > c.first; });
-                        cands.resize(static_cast<size_t>(params.top_k));
+                    if (params.top_k > 0 && params.top_k < vocab_size) {
+                        select_top_k(lv, vocab_size, params.top_k, cands);
+                        while (cands.size() > 1 && cands.back().first < sc_cut) cands.pop_back();
                     } else {
+                        for (int sv = 0; sv < vocab_size; ++sv) {
+                            if (lv[sv] >= sc_cut) cands.emplace_back(lv[sv], sv);
+                        }
+                        if (cands.empty()) cands.emplace_back(mx, best);
                         std::sort(cands.begin(), cands.end(),
                                   [](const auto& a, const auto& c) { return a.first > c.first; });
                     }
@@ -1855,22 +1836,16 @@ int32_t BasilEngine::generate(
             int draft_pos[kMaxDrafts];
             int32_t draft_tok[kMaxDrafts];
             int m = 0;
-            if (preset.k_max > 0 && n_open > n_free) {
-                if (preset.tau_draft > 0.0f && preset.k_min < preset.k_max) {
-                    int m_dyn = 0;
-                    for (int i = n_free; i < std::min(k_scan, n_free + preset.k_max); ++i) {
-                        if (ws_ent[ranked[i]] > preset.tau_draft) break;
-                        ++m_dyn;
-                    }
-                    m = std::max(preset.k_min, std::min(preset.k_max, m_dyn + 1));
-                } else {
-                    m = preset.k_max;
-                }
-                m = std::min({m, kMaxDrafts, n_open - n_free});
-                for (int j = 0; j < m; ++j) {
-                    draft_pos[j] = ranked[n_free + j];
-                    draft_tok[j] = ws_drawn[draft_pos[j]];
-                }
+            // High-entropy guesses usually cost a full extra block and get
+            // discarded. Fall back to one fresh prediction in that case.
+            const int limit = std::min({preset.k_max, kMaxDrafts, n_open - n_free});
+            for (; m < limit; ++m) {
+                const int p = ranked[n_free + m];
+                // An EOS changes the padding and noise step of all later nodes.
+                // Let settle() handle it before proposing another batch.
+                if (ws_ent[p] > preset.tau_draft || is_stop_id(ws_drawn[p])) break;
+                draft_pos[m] = p;
+                draft_tok[m] = ws_drawn[p];
             }
 
             for (int i = 0; i < n_free; ++i) {

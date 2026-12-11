@@ -97,7 +97,9 @@ cargo build --release
 ./target/release/freakychat run nanbeige-4.3-3b-q4 --prompt "Explain CPU cache locality." --think
 ```
 
-Both models answer directly by default and use their bundled chat templates when compatible. The CLI accepts a separate system message with `--system "Reply in one word."`. Use `--think` in the CLI or `/think on` in the TUI to enable reasoning. Reasoning has its own 256-token budget, separate from the answer limit. The TUI budget can be set with `/think budget <32..4096>`.
+Both models answer directly by default and use their bundled chat templates when compatible. Basil uses greedy decoding and a fixed noise seed by default. Set `--temp 0.6` for varied replies. Nanbeige reads sampling settings from its GGUF and gets a short instruction to follow the requested language and format. An explicit `--system "Reply in one word."` replaces that instruction.
+
+Use `--think` in the CLI or `/think on` in the TUI to enable reasoning. Reasoning has its own 256-token budget, separate from the answer limit. The TUI budget can be set with `/think budget <32..4096>`.
 
 ## Documentation
 
@@ -119,7 +121,7 @@ Both models answer directly by default and use their bundled chat templates when
 | `/loops <1..4>` | Tune Basil-1B core loop depth (`4` = default quality, `2` = turbo) |
 | `/quant <q4 \| q8 \| bf16>` | Choose Basil-1B weight mode (reload model to apply) |
 | `/threads <n>` | Set engine threads while generation is idle |
-| `/temp <0.0..2.0>` | Set sampling temperature (`0` = greedy, default `0.6`) |
+| `/temp <0.0..2.0>` | Set sampling temperature (`0` = greedy, default for Basil, `0.6` for Nanbeige4.3) |
 | `/max <64..4096>` | Set the maximum new tokens per reply (default `512`) |
 | `/save <name>` | Save the current chat under a name |
 | `/load <name>` | Open a saved chat while generation is idle |

@@ -675,6 +675,26 @@ int32_t freaky_run_self_tests(char* report_buf, size_t report_buf_len) try {
     std::ostringstream oss;
     int fails = 0;
 
+    // Compare bounded selection against sorting all candidates, including ties.
+    {
+        std::vector<float> logits(1031);
+        std::vector<std::pair<float, int32_t>> got, ref;
+        for (int i = 0; i < static_cast<int>(logits.size()); ++i) {
+            logits[i] = static_cast<float>((i * 71) % 97 - 48);
+            ref.emplace_back(logits[i], i);
+        }
+        std::sort(ref.begin(), ref.end(), [](auto a, auto b) {
+            return a.first == b.first ? a.second < b.second : a.first > b.first;
+        });
+        bool ok = true;
+        for (int k : {1, 20, 3, 78, 1031, 0}) {
+            select_top_k(logits.data(), logits.size(), k, got);
+            ok &= got.size() == static_cast<size_t>(k) && std::equal(got.begin(), got.end(), ref.begin());
+        }
+        if (!ok) ++fails;
+        oss << (ok ? "PASS" : "FAIL") << " bounded top-k vs full sort with ties\n";
+    }
+
     constexpr int N = 512;
     std::vector<float> w_f32(N), x_f32(N), deq(N);
     for (int i = 0; i < N; ++i) {
