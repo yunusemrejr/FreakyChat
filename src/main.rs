@@ -380,7 +380,9 @@ fn cmd_run(
         basil_loops: loops,
         ..Default::default()
     };
-    if !info.is_diffusion && params.read_gguf_sampling(&path).is_err() {
+    if info.is_diffusion {
+        params.temperature = 0.0;
+    } else if params.read_gguf_sampling(&path).is_err() {
         eprintln!("Could not read model sampling settings; using defaults.");
     }
     if let Some(temp) = temp { params.temperature = temp; }

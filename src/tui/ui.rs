@@ -361,7 +361,7 @@ fn stream_header(app: &AppState, pal: &Palette, accent: Color) -> Line<'static> 
     let mut hdr = vec![
         Span::styled("┃ ", Style::default().fg(accent).add_modifier(Modifier::BOLD)),
         Span::styled(
-            format!("{} {} ", braille_spinner(app.clock.tick), model_name),
+            format!("{} {}  ", braille_spinner(app.clock.tick), model_name),
             Style::default().fg(accent).add_modifier(Modifier::BOLD),
         ),
     ];
@@ -392,12 +392,100 @@ fn render_stream_text(lines: &mut Vec<Line<'static>>, app: &AppState, key: Layou
     }
 }
 
+/// Decide which tokens in `live_diff_tokens` are visible in the preview line below `denoise`,
+/// hiding reasoning when `!show_thinking`.
+/// Returns `None` when the entire live block is inside hidden thinking; otherwise returns one
+/// `Option<&str>` per block slot (`None` = hidden reasoning slot, `Some(slice)` = visible slice).
+fn diffusion_preview_slices<'a>(
+    streaming_text: &str,
+    live_diff_tokens: &'a [String],
+    show_thinking: bool,
+) -> Option<Vec<Option<&'a str>>> {
+    if show_thinking {
+        return Some(live_diff_tokens.iter().map(|s| Some(s.as_str())).collect());
+    }
+    let segments = parse_thinking(streaming_text, true);
+    let open_in_stream = matches!(segments.last(), Some(ContentSegment::Thinking { closed: false, .. }));
+    let closed_in_stream = segments.iter().any(|s| matches!(s, ContentSegment::Thinking { closed: true, .. }));
+    if !open_in_stream && closed_in_stream {
+        return Some(live_diff_tokens.iter().map(|s| Some(s.as_str())).collect());
+    }
+
+    let mut in_thinking = open_in_stream;
+    if !in_thinking {
+        let open_pos = live_diff_tokens.iter().position(|t| t.contains("<think>"));
+        let close_pos = live_diff_tokens.iter().position(|t| t.contains("</think>"));
+        let starts_thinking = match (open_pos, close_pos) {
+            (Some(o), Some(c)) => o <= c,
+            (Some(_), None) | (None, Some(_)) => true,
+            (None, None) => false,
+        };
+        if !starts_thinking {
+            return Some(live_diff_tokens.iter().map(|s| Some(s.as_str())).collect());
+        }
+        if open_pos.is_none() {
+            in_thinking = true;
+        }
+    }
+
+    let mut out = Vec::with_capacity(live_diff_tokens.len());
+    let mut any_visible = false;
+    for tok in live_diff_tokens {
+        let s = tok.as_str();
+        if !in_thinking {
+            if let Some(open_at) = s.find("<think>") {
+                let before = &s[..open_at];
+                let after_open = &s[open_at + "<think>".len()..];
+                if let Some(close_at) = after_open.find("</think>") {
+                    let after = &after_open[close_at + "</think>".len()..];
+                    let chosen = if !after.is_empty() { after } else { before };
+                    if chosen.is_empty() {
+                        out.push(None);
+                    } else {
+                        out.push(Some(chosen));
+                        any_visible = true;
+                    }
+                } else {
+                    in_thinking = true;
+                    if before.is_empty() {
+                        out.push(None);
+                    } else {
+                        out.push(Some(before));
+                        any_visible = true;
+                    }
+                }
+            } else {
+                out.push(Some(s));
+                any_visible = true;
+            }
+        } else if let Some(close_at) = s.find("</think>") {
+            in_thinking = false;
+            let after = &s[close_at + "</think>".len()..];
+            if after.is_empty() {
+                out.push(None);
+            } else {
+                out.push(Some(after));
+                any_visible = true;
+            }
+        } else {
+            out.push(None);
+        }
+    }
+    any_visible.then_some(out)
+}
+
 fn append_diffusion_preview(lines: &mut Vec<Line<'static>>, app: &AppState, pal: &Palette) {
     if !app.live_diff_tokens.is_empty() {
+        let visible = diffusion_preview_slices(
+            &app.streaming_text,
+            &app.live_diff_tokens,
+            app.show_thinking,
+        );
         let (heat, preview) = basil_crystallization_spans(
             &app.live_diff_tokens,
             &app.live_diff_conf,
             &app.live_diff_frozen,
+            visible.as_deref(),
             &app.clock,
             pal,
         );
@@ -408,9 +496,11 @@ fn append_diffusion_preview(lines: &mut Vec<Line<'static>>, app: &AppState, pal:
         hline.extend(heat);
         lines.push(Line::from(hline));
 
-        let mut pline = vec![Span::styled("┃ ", Style::default().fg(pal.basil_lime))];
-        pline.extend(preview);
-        lines.push(Line::from(pline));
+        if preview.iter().any(|s| !s.content.trim().is_empty()) {
+            let mut pline = vec![Span::styled("┃ ", Style::default().fg(pal.basil_lime))];
+            pline.extend(preview);
+            lines.push(Line::from(pline));
+        }
     }
 }
 
@@ -989,11 +1079,19 @@ fn render_content(lines: &mut Vec<Line<'static>>, text: &str, streaming: bool, s
                         lines.push(Line::from(vec![Span::styled("┆ ", Style::default().fg(pal.nanbeige_gold)), Span::styled(line, Style::default().fg(pal.fg_muted).add_modifier(Modifier::ITALIC))]));
                     }
                 } else {
-                    let title = if !closed && streaming { "thinking…" } else if !closed { "reasoning (unfinished" } else { "reasoning collapsed (" };
-                    let summary = if !closed && streaming { format!("{title} (~{n} words · Ctrl+T to expand)") } else { format!("{title} · ~{n} words · Ctrl+T to expand)").replace("( ·", "(") };
+                    let summary = if !closed && streaming {
+                        format!("thinking… (~{n} words · Ctrl+T to expand)")
+                    } else if closed {
+                        format!("reasoning (~{n} words · Ctrl+T to expand)")
+                    } else {
+                        format!("reasoning unfinished (~{n} words · Ctrl+T to expand)")
+                    };
                     lines.push(Line::from(vec![Span::styled("┆ ", Style::default().fg(pal.nanbeige_gold)), Span::styled(summary, Style::default().fg(pal.fg_dim).add_modifier(Modifier::ITALIC))]));
                     if !closed && !streaming && !has_answer {
-                        lines.push(Line::from(Span::styled("  Reasoning ended before an answer; press Ctrl+T to view it.", Style::default().fg(pal.fg_dim))));
+                        lines.push(Line::from(vec![
+                            Span::styled("┃ ", Style::default().fg(rail)),
+                            Span::styled("Reasoning ended before an answer; press Ctrl+T to view it.", Style::default().fg(pal.fg_dim)),
+                        ]));
                     }
                 }
                 after_thinking = true;
@@ -1411,6 +1509,124 @@ Answer.
                 assert!(drawn.is_ok(), "rendering panicked at {width}x{height} with modal {modal:?}");
             }
         }
+    }
+
+    fn line_text(line: &Line<'_>) -> String {
+        line.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    #[test]
+    fn diffusion_preview_hides_reasoning_and_strips_control_tokens() {
+        let pal = Palette::for_mode(ThemeMode::PrismDark);
+        let mut app = AppState::new(crate::ffi::CpuInfo::detect());
+        app.show_thinking = false;
+
+        // Case 1: <think> starts inside the live diffusion block (no streaming_text yet) -> hide preview line.
+        app.streaming_text.clear();
+        app.live_diff_tokens = vec!["<think>".into(), "\n".into(), "secret".into(), " plan".into()];
+        app.live_diff_conf = vec![1.0, 1.0, 0.9, 0.8];
+        app.live_diff_frozen = vec![1, 1, 1, 0];
+        let mut lines = Vec::new();
+        append_diffusion_preview(&mut lines, &app, &pal);
+        assert_eq!(lines.len(), 1, "only denoise heatmap should render while thinking is hidden");
+        assert!(line_text(&lines[0]).starts_with("┃ denoise "));
+
+        // Case 2: unclosed <think> in streaming_text with no </think> in live block -> hide preview line.
+        app.streaming_text = "<think>\nThinking so far".into();
+        app.live_diff_tokens = vec![" still".into(), " reasoning".into()];
+        app.live_diff_conf = vec![1.0, 0.9];
+        app.live_diff_frozen = vec![1, 0];
+        lines.clear();
+        append_diffusion_preview(&mut lines, &app, &pal);
+        assert_eq!(lines.len(), 1);
+        assert!(!line_text(&lines[0]).contains("reasoning"));
+
+        // Case 3: </think> appears mid-block -> render ONLY tokens after </think>, with control tokens stripped.
+        app.live_diff_tokens = vec![
+            " hidden".into(),
+            "</think>".into(),
+            "\n".into(),
+            "42".into(),
+            "<|im_end|>".into(),
+            "<|pad|>".into(),
+        ];
+        app.live_diff_conf = vec![1.0, 1.0, 1.0, 1.0, 1.0, 0.9];
+        app.live_diff_frozen = vec![1, 1, 1, 1, 1, 0];
+        lines.clear();
+        append_diffusion_preview(&mut lines, &app, &pal);
+        assert_eq!(lines.len(), 2);
+        let preview = line_text(&lines[1]);
+        assert!(preview.starts_with("┃ "));
+        assert!(preview.contains("42"));
+        assert!(!preview.contains("hidden"));
+        assert!(!preview.contains("</think>"));
+        assert!(!preview.contains("<|im_end|>"));
+        assert!(!preview.contains("<|pad|>"));
+        assert!(!preview.contains('↵'));
+
+        // Case 4: show_thinking == true -> renders sanitized preview without control tokens or '↵'.
+        app.show_thinking = true;
+        app.streaming_text.clear();
+        app.live_diff_tokens = vec![
+            "<think>".into(),
+            "\n".into(),
+            "step".into(),
+            " 1".into(),
+            "<|endoftext|>".into(),
+        ];
+        app.live_diff_conf = vec![1.0, 1.0, 1.0, 0.9, 1.0];
+        app.live_diff_frozen = vec![1, 1, 1, 0, 1];
+        lines.clear();
+        append_diffusion_preview(&mut lines, &app, &pal);
+        assert_eq!(lines.len(), 2);
+        let preview = line_text(&lines[1]);
+        assert!(preview.contains("step 1"));
+        assert!(!preview.contains("<think>"));
+        assert!(!preview.contains("<|endoftext|>"));
+        assert!(!preview.contains('↵'));
+    }
+
+    #[test]
+    fn render_content_formats_reasoning_summaries_and_unfinished_rail() {
+        let pal = Palette::for_mode(ThemeMode::PrismDark);
+        let rail = pal.basil_lime;
+
+        // Streaming unclosed thinking.
+        let mut lines = Vec::new();
+        render_content(&mut lines, "<think>one two three", true, false, 80, rail, &pal);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(line_text(&lines[0]), "┆ thinking… (~3 words · Ctrl+T to expand)");
+
+        // Finished & closed thinking + answer.
+        lines.clear();
+        render_content(&mut lines, "<think>one two</think>\nHello", false, false, 80, rail, &pal);
+        assert_eq!(line_text(&lines[0]), "┆ reasoning (~2 words · Ctrl+T to expand)");
+        assert_eq!(line_text(&lines[1]), "┃ Hello");
+
+        // Finished & unfinished thinking with no answer -> clean parens + aligned rail.
+        lines.clear();
+        render_content(&mut lines, "<think>one two three four", false, false, 80, rail, &pal);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(line_text(&lines[0]), "┆ reasoning unfinished (~4 words · Ctrl+T to expand)");
+        assert_eq!(
+            line_text(&lines[1]),
+            "┃ Reasoning ended before an answer; press Ctrl+T to view it."
+        );
+        assert_eq!(lines[1].spans[0].content.as_ref(), "┃ ");
+    }
+
+    #[test]
+    fn braille_spinner_never_returns_vertical_bars_and_header_uses_double_space() {
+        for tick in 0..120 {
+            let glyph = braille_spinner(tick);
+            assert_ne!(glyph, "▌");
+            assert_ne!(glyph, "▐");
+        }
+        let mut app = AppState::new(crate::ffi::CpuInfo::detect());
+        app.loaded_model = Some(test_model());
+        let pal = Palette::for_mode(ThemeMode::PrismDark);
+        let hdr = line_text(&stream_header(&app, &pal, pal.basil_lime));
+        assert!(hdr.contains("Basil-1B  block #"), "unexpected header: {hdr:?}");
     }
 
 }

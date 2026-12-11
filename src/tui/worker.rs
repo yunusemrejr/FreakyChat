@@ -486,7 +486,9 @@ impl Worker {
                     }
                 };
                 let mut sampling = FreakyGenParams::default();
-                if !info.is_diffusion && sampling.read_gguf_sampling(&model.path).is_err() {
+                if info.is_diffusion {
+                    sampling.temperature = 0.0;
+                } else if sampling.read_gguf_sampling(&model.path).is_err() {
                     self.send(WorkerEvent::Info("Could not read model sampling settings; using defaults.".into()));
                 }
                 self.loaded = Some(Loaded { engine, tokenizer, chat_format, sampling, info, name: model.display_name, path: model.path });

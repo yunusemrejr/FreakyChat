@@ -962,120 +962,124 @@ int32_t freaky_run_self_tests(char* report_buf, size_t report_buf_len) try {
         oss << "  KV remove_range elapsed: " << elapsed.count() << " ms\n";
     }
 
-    // 5. RepackedQ4_0x8 and RepackedQ8_0x8 batched GEMM (M=32) vs scalar reference (rel_err < 1e-2)
+    // 5. RepackedQ4_0x8 and RepackedQ8_0x8 batched GEMM (M=32 and M=12) vs dequantized reference (rel_err < 1e-4)
     {
-        constexpr int M = 32;
-        constexpr int OUT = 43; // non-multiple of 8 to test full blocks + partial tail!
-        constexpr int IN = 256;
-        uint64_t seed = 0x123456789ABCDEF0ULL;
-        auto next_f = [&]() -> float {
-            seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
-            return (static_cast<float>((seed >> 40) & 0xFFFFu) / 32768.0f) - 1.0f;
-        };
-        std::vector<float> X(static_cast<size_t>(M) * IN);
-        for (int m = 0; m < M; ++m) {
-            for (int c = 0; c < IN; ++c) {
-                X[static_cast<size_t>(m) * IN + c] = 0.25f + next_f() * 0.9f;
-            }
-        }
-        std::vector<BlockQ8Act> Xq(static_cast<size_t>(M) * (IN / 32));
-        for (int m = 0; m < M; ++m) {
-            quantize_act_q8(X.data() + static_cast<size_t>(m) * IN,
-                            Xq.data() + static_cast<size_t>(m) * (IN / 32), IN);
-        }
-        std::vector<float> bias(OUT);
-        std::vector<float> W_f32(static_cast<size_t>(OUT) * IN);
-        for (int r = 0; r < OUT; ++r) {
-            bias[r] = next_f() * 0.5f;
-            for (int c = 0; c < IN; ++c) {
-                W_f32[static_cast<size_t>(r) * IN + c] = 0.2f + next_f() * 1.1f;
-            }
-        }
-
-        // Q4_0x8
-        {
-            std::vector<BlockQ4_0> Wq(static_cast<size_t>(OUT) * (IN / 32));
-            std::vector<float> W_deq(static_cast<size_t>(OUT) * IN);
-            for (int r = 0; r < OUT; ++r) {
-                quantize_row_q4_0(W_f32.data() + static_cast<size_t>(r) * IN,
-                                  Wq.data() + static_cast<size_t>(r) * (IN / 32), IN);
-                dequantize_row(Wq.data() + static_cast<size_t>(r) * (IN / 32), GGML_TYPE_Q4_0,
-                               W_deq.data() + static_cast<size_t>(r) * IN, IN);
-            }
-            RepackedMatrix W_rep;
-            repack_q4_0_8x(Wq.data(), OUT, IN, W_rep);
-            std::vector<float> Y_got(static_cast<size_t>(M) * OUT, 0.0f);
-            matmul_repacked_range(W_rep, Xq.data(), bias.data(), Y_got.data(), M, 0, W_rep.rows_padded);
-
-            double num = 0.0, den = 0.0;
-            float max_qerr = 0.0f;
+        for (const auto dims : {std::pair<int, int>{32, 43}, std::pair<int, int>{12, 20}}) {
+            const int M = dims.first;
+            const int OUT = dims.second; // Full blocks and partial tail.
+            constexpr int IN = 256;
+            uint64_t seed = 0x123456789ABCDEF0ULL;
+            auto next_f = [&]() -> float {
+                seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+                return (static_cast<float>((seed >> 40) & 0xFFFFu) / 32768.0f) - 1.0f;
+            };
+            std::vector<float> X(static_cast<size_t>(M) * IN);
             for (int m = 0; m < M; ++m) {
-                for (int r = 0; r < OUT; ++r) {
-                    double ref = bias[r];
-                    for (int c = 0; c < IN; ++c) {
-                        ref += static_cast<double>(W_deq[static_cast<size_t>(r) * IN + c]) *
-                               static_cast<double>(X[static_cast<size_t>(m) * IN + c]);
-                    }
-                    double got = static_cast<double>(Y_got[static_cast<size_t>(m) * OUT + r]);
-                    double d = ref - got;
-                    num += d * d;
-                    den += ref * ref;
-                    float qref = vec_dot_q4_0_q8(Wq.data() + static_cast<size_t>(r) * (IN / 32),
-                                                 Xq.data() + static_cast<size_t>(m) * (IN / 32), IN) + bias[r];
-                    float qe = std::fabs(qref - static_cast<float>(got)) / std::max(1.0f, std::fabs(qref));
-                    if (qe > max_qerr) max_qerr = qe;
+                for (int c = 0; c < IN; ++c) {
+                    X[static_cast<size_t>(m) * IN + c] = 0.25f + next_f() * 0.9f;
                 }
             }
-            float l2_rel = static_cast<float>(std::sqrt(num / std::max(1e-12, den)));
-            if (l2_rel >= 1e-2f || max_qerr >= 1e-4f) {
-                fails++;
-                oss << "FAIL RepackedQ4_0x8 GEMM (M=32) l2_rel=" << l2_rel << " exact_err=" << max_qerr << "\n";
-            } else {
-                oss << "PASS RepackedQ4_0x8 GEMM (M=32, rel_err=" << l2_rel << ", exact_err=" << max_qerr << ")\n";
-            }
-        }
-
-        // Q8_0x8 (include -128 edge case in weights!)
-        {
-            std::vector<BlockQ8_0> Wq(static_cast<size_t>(OUT) * (IN / 32));
-            std::vector<float> W_deq(static_cast<size_t>(OUT) * IN);
-            for (int r = 0; r < OUT; ++r) {
-                quantize_row_q8_0(W_f32.data() + static_cast<size_t>(r) * IN,
-                                  Wq.data() + static_cast<size_t>(r) * (IN / 32), IN);
-                if (r == 0) { Wq[0].qs[0] = -128; Wq[0].qs[15] = -128; }
-                dequantize_row(Wq.data() + static_cast<size_t>(r) * (IN / 32), GGML_TYPE_Q8_0,
-                               W_deq.data() + static_cast<size_t>(r) * IN, IN);
-            }
-            RepackedMatrix W_rep;
-            repack_q8_0_8x(Wq.data(), OUT, IN, W_rep);
-            std::vector<float> Y_got(static_cast<size_t>(M) * OUT, 0.0f);
-            matmul_repacked_range(W_rep, Xq.data(), bias.data(), Y_got.data(), M, 0, W_rep.rows_padded);
-
-            double num = 0.0, den = 0.0;
-            float max_qerr = 0.0f;
+            std::vector<BlockQ8Act> Xq(static_cast<size_t>(M) * (IN / 32));
             for (int m = 0; m < M; ++m) {
-                for (int r = 0; r < OUT; ++r) {
-                    double ref = bias[r];
-                    for (int c = 0; c < IN; ++c) {
-                        ref += static_cast<double>(W_deq[static_cast<size_t>(r) * IN + c]) *
-                               static_cast<double>(X[static_cast<size_t>(m) * IN + c]);
-                    }
-                    double got = static_cast<double>(Y_got[static_cast<size_t>(m) * OUT + r]);
-                    double d = ref - got;
-                    num += d * d;
-                    den += ref * ref;
-                    float qref = vec_dot_q8_0_q8(Wq.data() + static_cast<size_t>(r) * (IN / 32),
-                                                 Xq.data() + static_cast<size_t>(m) * (IN / 32), IN) + bias[r];
-                    float qe = std::fabs(qref - static_cast<float>(got)) / std::max(1.0f, std::fabs(qref));
-                    if (qe > max_qerr) max_qerr = qe;
+                quantize_act_q8(X.data() + static_cast<size_t>(m) * IN,
+                                Xq.data() + static_cast<size_t>(m) * (IN / 32), IN);
+            }
+            std::vector<float> bias(OUT);
+            std::vector<float> W_f32(static_cast<size_t>(OUT) * IN);
+            for (int r = 0; r < OUT; ++r) {
+                bias[r] = next_f() * 0.5f;
+                for (int c = 0; c < IN; ++c) {
+                    W_f32[static_cast<size_t>(r) * IN + c] = 0.2f + next_f() * 1.1f;
                 }
             }
-            float l2_rel = static_cast<float>(std::sqrt(num / std::max(1e-12, den)));
-            if (l2_rel >= 1e-2f || max_qerr >= 1e-4f) {
-                fails++;
-                oss << "FAIL RepackedQ8_0x8 GEMM (M=32) l2_rel=" << l2_rel << " exact_err=" << max_qerr << "\n";
-            } else {
-                oss << "PASS RepackedQ8_0x8 GEMM (M=32, rel_err=" << l2_rel << ", exact_err=" << max_qerr << ")\n";
+
+            // Q4_0x8
+            {
+                std::vector<BlockQ4_0> Wq(static_cast<size_t>(OUT) * (IN / 32));
+                std::vector<float> W_deq(static_cast<size_t>(OUT) * IN);
+                for (int r = 0; r < OUT; ++r) {
+                    quantize_row_q4_0(W_f32.data() + static_cast<size_t>(r) * IN,
+                                      Wq.data() + static_cast<size_t>(r) * (IN / 32), IN);
+                    dequantize_row(Wq.data() + static_cast<size_t>(r) * (IN / 32), GGML_TYPE_Q4_0,
+                                   W_deq.data() + static_cast<size_t>(r) * IN, IN);
+                }
+                RepackedMatrix W_rep;
+                repack_q4_0_8x(Wq.data(), OUT, IN, W_rep);
+                std::vector<float> Y_got(static_cast<size_t>(M) * OUT, 0.0f);
+                matmul_repacked_range(W_rep, Xq.data(), bias.data(), Y_got.data(), M, 0, W_rep.rows_padded);
+
+                double num = 0.0, den = 0.0;
+                float max_qerr = 0.0f;
+                for (int m = 0; m < M; ++m) {
+                    for (int r = 0; r < OUT; ++r) {
+                        double ref = bias[r];
+                        for (int c = 0; c < IN; ++c) {
+                            ref += static_cast<double>(W_deq[static_cast<size_t>(r) * IN + c]) *
+                                   static_cast<double>(Xq[static_cast<size_t>(m) * (IN / 32) + c / 32].d) *
+                                   Xq[static_cast<size_t>(m) * (IN / 32) + c / 32].qs[c % 32];
+                        }
+                        double got = static_cast<double>(Y_got[static_cast<size_t>(m) * OUT + r]);
+                        double d = ref - got;
+                        num += d * d;
+                        den += ref * ref;
+                        float qref = vec_dot_q4_0_q8(Wq.data() + static_cast<size_t>(r) * (IN / 32),
+                                                     Xq.data() + static_cast<size_t>(m) * (IN / 32), IN) + bias[r];
+                        float qe = std::fabs(qref - static_cast<float>(got)) / std::max(1.0f, std::fabs(qref));
+                        if (qe > max_qerr) max_qerr = qe;
+                    }
+                }
+                float l2_rel = static_cast<float>(std::sqrt(num / std::max(1e-12, den)));
+                if (l2_rel >= 1e-4f || max_qerr >= 1e-4f) {
+                    fails++;
+                    oss << "FAIL RepackedQ4_0x8 GEMM (M=" << M << ", OUT=" << OUT << ") l2_rel=" << l2_rel << " exact_err=" << max_qerr << "\n";
+                } else {
+                    oss << "PASS RepackedQ4_0x8 GEMM (M=" << M << ", OUT=" << OUT << ", rel_err=" << l2_rel << ", exact_err=" << max_qerr << ")\n";
+                }
+            }
+
+            // Q8_0x8 (include -128 edge case in weights!)
+            {
+                std::vector<BlockQ8_0> Wq(static_cast<size_t>(OUT) * (IN / 32));
+                std::vector<float> W_deq(static_cast<size_t>(OUT) * IN);
+                for (int r = 0; r < OUT; ++r) {
+                    quantize_row_q8_0(W_f32.data() + static_cast<size_t>(r) * IN,
+                                      Wq.data() + static_cast<size_t>(r) * (IN / 32), IN);
+                    if (r == 0) { Wq[0].qs[0] = -128; Wq[0].qs[15] = -128; }
+                    dequantize_row(Wq.data() + static_cast<size_t>(r) * (IN / 32), GGML_TYPE_Q8_0,
+                                   W_deq.data() + static_cast<size_t>(r) * IN, IN);
+                }
+                RepackedMatrix W_rep;
+                repack_q8_0_8x(Wq.data(), OUT, IN, W_rep);
+                std::vector<float> Y_got(static_cast<size_t>(M) * OUT, 0.0f);
+                matmul_repacked_range(W_rep, Xq.data(), bias.data(), Y_got.data(), M, 0, W_rep.rows_padded);
+
+                double num = 0.0, den = 0.0;
+                float max_qerr = 0.0f;
+                for (int m = 0; m < M; ++m) {
+                    for (int r = 0; r < OUT; ++r) {
+                        double ref = bias[r];
+                        for (int c = 0; c < IN; ++c) {
+                            ref += static_cast<double>(W_deq[static_cast<size_t>(r) * IN + c]) *
+                                   static_cast<double>(Xq[static_cast<size_t>(m) * (IN / 32) + c / 32].d) *
+                                   Xq[static_cast<size_t>(m) * (IN / 32) + c / 32].qs[c % 32];
+                        }
+                        double got = static_cast<double>(Y_got[static_cast<size_t>(m) * OUT + r]);
+                        double d = ref - got;
+                        num += d * d;
+                        den += ref * ref;
+                        float qref = vec_dot_q8_0_q8(Wq.data() + static_cast<size_t>(r) * (IN / 32),
+                                                     Xq.data() + static_cast<size_t>(m) * (IN / 32), IN) + bias[r];
+                        float qe = std::fabs(qref - static_cast<float>(got)) / std::max(1.0f, std::fabs(qref));
+                        if (qe > max_qerr) max_qerr = qe;
+                    }
+                }
+                float l2_rel = static_cast<float>(std::sqrt(num / std::max(1e-12, den)));
+                if (l2_rel >= 1e-4f || max_qerr >= 1e-4f) {
+                    fails++;
+                    oss << "FAIL RepackedQ8_0x8 GEMM (M=" << M << ", OUT=" << OUT << ") l2_rel=" << l2_rel << " exact_err=" << max_qerr << "\n";
+                } else {
+                    oss << "PASS RepackedQ8_0x8 GEMM (M=" << M << ", OUT=" << OUT << ", rel_err=" << l2_rel << ", exact_err=" << max_qerr << ")\n";
+                }
             }
         }
     }

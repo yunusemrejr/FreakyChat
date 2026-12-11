@@ -65,9 +65,9 @@ pub fn kinetic_ribbon_spans(clock: &AnimClock, width: usize, light_mode: bool) -
     spans
 }
 
-/// Crisp universal geometric spinner (renders razor-sharp in every Linux monospace font)
+/// Smooth braille spinner (avoids vertical bar glyphs that collide with the message rail)
 pub fn braille_spinner(tick: u64) -> &'static str {
-    const FRAMES: [&str; 8] = ["▖", "▌", "▛", "▀", "▜", "▐", "▟", "▄"];
+    const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
     FRAMES[((tick / 3) as usize) % FRAMES.len()]
 }
 
@@ -100,12 +100,37 @@ pub fn nanbeige_loop_pulse(clock: &AnimClock, n_loops: i32, pal: &Palette) -> Ve
     spans
 }
 
+const DIFFUSION_CONTROL_TOKENS: [&str; 5] = [
+    "<think>",
+    "</think>",
+    "<|im_end|>",
+    "<|endoftext|>",
+    "<|pad|>",
+];
+
+fn sanitize_diffusion_piece(raw: &str) -> Option<String> {
+    let mut s = raw.to_string();
+    let mut stripped_ctrl = false;
+    for ctrl in DIFFUSION_CONTROL_TOKENS {
+        if s.contains(ctrl) {
+            s = s.replace(ctrl, "");
+            stripped_ctrl = true;
+        }
+    }
+    let clean = s.replace('\r', "").replace('\n', " ");
+    if stripped_ctrl && clean.is_empty() {
+        return None;
+    }
+    Some(clean)
+}
+
 /// Live Basil-1B 32-token Diffusion Crystallization visualizer!
 /// Shows each of the 32 block slots transitioning from shimmering spectral noise -> amber draft -> electric lime locked token
 pub fn basil_crystallization_spans(
     tokens: &[String],
     conf: &[f32],
     frozen: &[u8],
+    visible_slices: Option<&[Option<&str>]>,
     clock: &AnimClock,
     pal: &Palette,
 ) -> (Vec<Span<'static>>, Vec<Span<'static>>) {
@@ -119,12 +144,14 @@ pub fn basil_crystallization_spans(
     for i in 0..tokens.len() {
         let is_locked = frozen.get(i).copied().unwrap_or(0) != 0;
         let c = conf.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
-        let tok_txt = tokens.get(i).map(|s| s.as_str()).unwrap_or("");
-        let clean = tok_txt.replace('\n', "↵").replace('\r', "");
+        let visible_txt = visible_slices.and_then(|slices| slices.get(i).copied().flatten());
 
         if is_locked {
             heat.push(Span::styled("█", Style::default().fg(pal.basil_lime)));
-            if !clean.is_empty() {
+            if let Some(raw) = visible_txt
+                && let Some(clean) = sanitize_diffusion_piece(raw)
+                && !clean.is_empty()
+            {
                 preview.push(Span::styled(
                     clean,
                     Style::default().fg(pal.fg).add_modifier(Modifier::BOLD),
@@ -133,13 +160,19 @@ pub fn basil_crystallization_spans(
         } else if c >= 0.45 {
             let col = lerp_rgb((251, 191, 36), (74, 222, 128), ((c - 0.45) / 0.55) as f64);
             heat.push(Span::styled("▓", Style::default().fg(col)));
-            let piece = if clean.is_empty() { "·".to_string() } else { clean };
-            preview.push(Span::styled(piece, Style::default().fg(col)));
+            if let Some(raw) = visible_txt
+                && let Some(clean) = sanitize_diffusion_piece(raw)
+            {
+                let piece = if clean.is_empty() { "·".to_string() } else { clean };
+                preview.push(Span::styled(piece, Style::default().fg(col)));
+            }
         } else {
             let g_idx = ((clock.tick as usize) / 2 + i * 3) % NOISE_GLYPHS.len();
             let col = lerp_rgb((232, 121, 249), (251, 113, 133), (i as f64 * 0.17 + clock.phase).sin() * 0.5 + 0.5);
             heat.push(Span::styled(NOISE_GLYPHS[g_idx].to_string(), Style::default().fg(col)));
-            preview.push(Span::styled(NOISE_GLYPHS[g_idx].to_string(), Style::default().fg(pal.fg_dim)));
+            if visible_txt.is_some() {
+                preview.push(Span::styled(NOISE_GLYPHS[g_idx].to_string(), Style::default().fg(pal.fg_dim)));
+            }
         }
     }
 

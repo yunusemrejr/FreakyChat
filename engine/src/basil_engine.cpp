@@ -882,8 +882,9 @@ void BasilEngine::build_rope_table(int max_pos) {
     }
 }
 
-void BasilEngine::ensure_workspace(int seq, int n_threads, int min_rope_pos) {
+void BasilEngine::ensure_workspace(int seq, int n_threads, int min_rope_pos, int n_nodes) {
     const int need_seq = std::max(seq, block_size);
+    const int need_nodes = std::max(1, std::min(n_nodes, kMaxBatchNodes));
     const int nt = std::max(1, n_threads);
 
     if (min_rope_pos > rope_max_pos) {
@@ -909,17 +910,18 @@ void BasilEngine::ensure_workspace(int seq, int n_threads, int min_rope_pos) {
         ws_act_q8.resize(s_q8);
     }
 
-    const size_t need_lmods = static_cast<size_t>(n_layers) * 6 * static_cast<size_t>(dim);
+    const size_t need_lmods = static_cast<size_t>(need_nodes) * static_cast<size_t>(n_layers) * 6 * static_cast<size_t>(dim);
     if (ws_layer_mods.size() < need_lmods) ws_layer_mods.resize(need_lmods);
-    const size_t need_fmod = 2 * static_cast<size_t>(dim);
+    const size_t need_fmod = static_cast<size_t>(need_nodes) * 2 * static_cast<size_t>(dim);
     if (ws_final_mod.size() < need_fmod) ws_final_mod.resize(need_fmod);
 
-    const size_t need_blk_dim = static_cast<size_t>(block_size) * static_cast<size_t>(dim);
+    const size_t one_blk_dim = static_cast<size_t>(block_size) * static_cast<size_t>(dim);
+    const size_t need_blk_dim = static_cast<size_t>(need_nodes) * one_blk_dim;
     if (ws_open_hidden.size() < need_blk_dim) ws_open_hidden.resize(need_blk_dim);
-    if (ws_latent_cur.size() < need_blk_dim)  ws_latent_cur.resize(need_blk_dim);
+    if (ws_latent_cur.size() < one_blk_dim)   ws_latent_cur.resize(one_blk_dim);
     if (ws_latent_next.size() < need_blk_dim) ws_latent_next.resize(need_blk_dim);
 
-    const size_t need_open_logits = static_cast<size_t>(block_size) * static_cast<size_t>(vocab_size);
+    const size_t need_open_logits = static_cast<size_t>(need_nodes) * static_cast<size_t>(block_size) * static_cast<size_t>(vocab_size);
     if (ws_open_logits.size() < need_open_logits) ws_open_logits.resize(need_open_logits);
 
     const size_t score_stride = static_cast<size_t>(std::max(1, x0_kv.max_ctx + ws_seq_cap));
@@ -946,7 +948,8 @@ void BasilEngine::run_backbone(
     float* hidden,
     int seq,
     int pos_offset,
-    float sigma,
+    const float* sigmas,
+    int n_nodes,
     int n_loops,
     bool collect_kv,
     const float* prev_latent,
@@ -954,10 +957,10 @@ void BasilEngine::run_backbone(
     uint64_t& rng_state
 ) {
     const int n_threads = get_engine_threads();
-    ensure_workspace(seq, n_threads, pos_offset + seq);
+    ensure_workspace(seq, n_threads, pos_offset + (n_nodes > 1 ? block_size : seq), n_nodes);
 
-    float base_cond[128];
-    compute_sigma_cond(sigma, base_cond);
+    float base_cond[kMaxBatchNodes][128];
+    for (int ni = 0; ni < n_nodes; ++ni) compute_sigma_cond(sigmas[ni], base_cond[ni]);
 
     // Build execution schedule: head [0..loop_start), body n_loops x [loop_start..loop_end), tail [loop_end..n_layers)
     ws_schedule.clear();
@@ -974,7 +977,7 @@ void BasilEngine::run_backbone(
     const int nb_dim = dim / 32;
     const int nb_mlp = mlp_dim / 32;
     const int six_dim = 6 * dim;
-    const int total_mod_rows = n_layers * six_dim;
+    const int total_mod_rows = n_nodes * n_layers * six_dim;
     const size_t score_stride = static_cast<size_t>(std::max(1, x0_kv.max_ctx + ws_seq_cap));
 
     const bool do_loophole = (prev_latent != nullptr && loophole && !loophole_norm.empty());
@@ -1000,7 +1003,7 @@ void BasilEngine::run_backbone(
         split_rows_aligned(mlp_dim, 32, tid, nthr, mr0, mr1);
         split_range(seq * n_heads, tid, nthr, sh0, sh1);
         split_range(total_mod_rows, tid, nthr, mod0, mod1);
-        split_range(2 * dim, tid, nthr, fm0, fm1);
+        split_range(n_nodes * 2 * dim, tid, nthr, fm0, fm1);
 
         const int dr1_c = std::min(dr1, dim);
         const int qr1_c = std::min(qr1, 3 * dim);
@@ -1011,24 +1014,25 @@ void BasilEngine::run_backbone(
         if (do_loophole) {
             for (int s = s0; s < s1; ++s) {
                 float* nb = ws_norm.data() + static_cast<size_t>(s) * dim;
-                layer_norm_no_bias(nb, prev_latent + static_cast<size_t>(s) * dim, loophole_norm.data(), dim, 1e-5f);
+                layer_norm_no_bias(nb, prev_latent + static_cast<size_t>(s % block_size) * dim, loophole_norm.data(), dim, 1e-5f);
                 vec_add_inplace_f32(hidden + static_cast<size_t>(s) * dim, nb, dim);
             }
         }
 
         // 0b. Precompute adaLN modulation ONCE for all n_layers (14) unique physical layers in parallel!
-        if (mod0 < mod1) {
-            int l = mod0 / six_dim;
-            int r = mod0 - l * six_dim;
-            for (int idx = mod0; idx < mod1; ++idx) {
-                const auto& L = layers[l];
-                ws_layer_mods[idx] = vec_dot_f32_f32(L.adaln_w.data() + static_cast<size_t>(r) * cond_dim, base_cond, cond_dim) + L.adaln_b[r];
-                if (++r == six_dim) { r = 0; ++l; }
-            }
+        for (int idx = mod0; idx < mod1; ++idx) {
+            const int ni = idx / (n_layers * six_dim);
+            const int local = idx % (n_layers * six_dim);
+            const int l = local / six_dim;
+            const int r = local % six_dim;
+            const auto& L = layers[l];
+            ws_layer_mods[idx] = vec_dot_f32_f32(L.adaln_w.data() + static_cast<size_t>(r) * cond_dim, base_cond[ni], cond_dim) + L.adaln_b[r];
         }
         if (!collect_kv) {
-            for (int r = fm0; r < fm1; ++r) {
-                ws_final_mod[r] = vec_dot_f32_f32(final_adaln_w.data() + static_cast<size_t>(r) * cond_dim, base_cond, cond_dim) + final_adaln_b[r];
+            for (int idx = fm0; idx < fm1; ++idx) {
+                const int ni = idx / (2 * dim);
+                const int r = idx % (2 * dim);
+                ws_final_mod[idx] = vec_dot_f32_f32(final_adaln_w.data() + static_cast<size_t>(r) * cond_dim, base_cond[ni], cond_dim) + final_adaln_b[r];
             }
         }
 
@@ -1088,14 +1092,6 @@ void BasilEngine::run_backbone(
             }
 
             const auto& L = layers[layer_idx];
-            const float* mod = ws_layer_mods.data() + static_cast<size_t>(layer_idx) * six_dim;
-            const float* shift_msa = mod + 0 * dim;
-            const float* scale_msa = mod + 1 * dim;
-            const float* gate_msa  = mod + 2 * dim;
-            const float* shift_mlp = mod + 3 * dim;
-            const float* scale_mlp = mod + 4 * dim;
-            const float* gate_mlp  = mod + 5 * dim;
-
             const bool qkv_use_repacked = !L.attn_qkv.repacked.empty();
             const bool qkv_need_q8 = qkv_use_repacked || ggml_is_non_k_quant(L.attn_qkv.type);
 
@@ -1103,7 +1099,8 @@ void BasilEngine::run_backbone(
             for (int s = s0; s < s1; ++s) {
                 float* nb = ws_norm.data() + static_cast<size_t>(s) * dim;
                 layer_norm_no_bias(nb, hidden + static_cast<size_t>(s) * dim, L.norm1.data(), dim, 1e-5f);
-                vec_modulate_f32(nb, nb, scale_msa, shift_msa, dim);
+                const float* mod = ws_layer_mods.data() + static_cast<size_t>((n_nodes == 1 ? 0 : s / block_size) * n_layers + layer_idx) * six_dim;
+                vec_modulate_f32(nb, nb, mod + dim, mod, dim);
                 if (qkv_need_q8) {
                     quantize_act_q8(nb, ws_act_q8.data() + static_cast<size_t>(s) * nb_dim, dim);
                 }
@@ -1137,7 +1134,7 @@ void BasilEngine::run_backbone(
                 std::memcpy(ks, src + 1 * dim, static_cast<size_t>(dim) * sizeof(float));
                 std::memcpy(vs, src + 2 * dim, static_cast<size_t>(dim) * sizeof(float));
 
-                const int pos = pos_offset + s;
+                const int pos = pos_offset + (n_nodes == 1 ? s : s % block_size);
                 const float* cos_r = rope_cos.data() + static_cast<size_t>(pos) * half_hd;
                 const float* sin_r = rope_sin.data() + static_cast<size_t>(pos) * half_hd;
                 apply_rope_cached(qs, n_heads, head_dim, head_dim, cos_r, sin_r, false);
@@ -1161,14 +1158,15 @@ void BasilEngine::run_backbone(
                 const int q_block = (pos_offset + s) / block_size;
                 const int max_t_pos = (q_block + 1) * block_size;
                 const int n_past = collect_kv ? std::min(past_len, max_t_pos) : past_len;
-                const int n_cur  = collect_kv ? std::max(0, std::min(seq, max_t_pos - pos_offset)) : seq;
+                const int n_cur  = collect_kv ? std::max(0, std::min(seq, max_t_pos - pos_offset)) : (n_nodes == 1 ? seq : block_size);
+                const int cur_start = n_nodes == 1 ? 0 : (s / block_size) * block_size;
                 const int total_k = n_past + n_cur;
 
                 for (int t = 0; t < n_past; ++t) {
                     my_scores[t] = x0_kv.dot_k(kv_slot, t, h, qh) * inv_sqrt_d;
                 }
                 for (int t = 0; t < n_cur; ++t) {
-                    const float* kh = ws_k.data() + (static_cast<size_t>(t) * n_heads + h) * head_dim;
+                    const float* kh = ws_k.data() + (static_cast<size_t>(cur_start + t) * n_heads + h) * head_dim;
                     my_scores[n_past + t] = vec_dot_f32_f32(qh, kh, head_dim) * inv_sqrt_d;
                 }
 
@@ -1182,7 +1180,7 @@ void BasilEngine::run_backbone(
                 for (int t = 0; t < n_cur; ++t) {
                     const float w = my_scores[n_past + t];
                     if (w > 1e-9f) {
-                        const float* vh = ws_v.data() + (static_cast<size_t>(t) * n_heads + h) * head_dim;
+                        const float* vh = ws_v.data() + (static_cast<size_t>(cur_start + t) * n_heads + h) * head_dim;
                         vec_axpy_f32(oh, w, vh, head_dim);
                     }
                 }
@@ -1215,7 +1213,7 @@ void BasilEngine::run_backbone(
                 const int dlen = dr1_c - dr0;
                 for (int s = 0; s < seq; ++s) {
                     vec_gated_residual_f32(hidden + static_cast<size_t>(s) * dim + dr0,
-                                           gate_msa + dr0,
+                                           ws_layer_mods.data() + static_cast<size_t>((n_nodes == 1 ? 0 : s / block_size) * n_layers + layer_idx) * six_dim + 2 * dim + dr0,
                                            ws_proj_out.data() + static_cast<size_t>(s) * dim + dr0, dlen);
                 }
             }
@@ -1229,7 +1227,8 @@ void BasilEngine::run_backbone(
             for (int s = s0; s < s1; ++s) {
                 float* nb = ws_norm.data() + static_cast<size_t>(s) * dim;
                 layer_norm_no_bias(nb, hidden + static_cast<size_t>(s) * dim, L.norm2.data(), dim, 1e-5f);
-                vec_modulate_f32(nb, nb, scale_mlp, shift_mlp, dim);
+                const float* mod = ws_layer_mods.data() + static_cast<size_t>((n_nodes == 1 ? 0 : s / block_size) * n_layers + layer_idx) * six_dim;
+                vec_modulate_f32(nb, nb, mod + 4 * dim, mod + 3 * dim, dim);
                 if (m0_need_q8) {
                     quantize_act_q8(nb, ws_act_q8.data() + static_cast<size_t>(s) * nb_dim, dim);
                 }
@@ -1285,7 +1284,7 @@ void BasilEngine::run_backbone(
                 const int dlen = dr1_c - dr0;
                 for (int s = 0; s < seq; ++s) {
                     vec_gated_residual_f32(hidden + static_cast<size_t>(s) * dim + dr0,
-                                           gate_mlp + dr0,
+                                           ws_layer_mods.data() + static_cast<size_t>((n_nodes == 1 ? 0 : s / block_size) * n_layers + layer_idx) * six_dim + 5 * dim + dr0,
                                            ws_proj_out.data() + static_cast<size_t>(s) * dim + dr0, dlen);
                 }
             }
@@ -1305,9 +1304,9 @@ void BasilEngine::run_backbone(
 
         // Parallel FinalNorm + adaLN modulation when !collect_kv
         if (!collect_kv) {
-            const float* fshift = ws_final_mod.data();
-            const float* fscale = ws_final_mod.data() + dim;
             for (int s = s0; s < s1; ++s) {
+                const float* fshift = ws_final_mod.data() + static_cast<size_t>(n_nodes == 1 ? 0 : s / block_size) * 2 * dim;
+                const float* fscale = fshift + dim;
                 float* hs = hidden + static_cast<size_t>(s) * dim;
                 float* nb = ws_norm.data() + static_cast<size_t>(s) * dim;
                 layer_norm_no_bias(nb, hs, final_norm_w.data(), dim, 1e-5f);
@@ -1346,8 +1345,8 @@ struct BasilDecodePreset {
 
 constexpr int kMaxDrafts = 11;
 constexpr BasilDecodePreset kPresetStepwise      = {0, 0, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0};
-constexpr BasilDecodePreset kPresetGatedOf       = {3, kMaxDrafts, 0.80f, 0.25f, 1.20f, 0.15f, 0.15f, 6};
-constexpr BasilDecodePreset kPresetGatedOfNoFree = {3, kMaxDrafts, 0.80f, 0.25f, 1.20f, 0.0f, 0.0f, 6};
+constexpr BasilDecodePreset kPresetGatedOf       = {2, 5, 0.80f, 0.25f, 1.20f, 0.15f, 0.15f, 6};
+constexpr BasilDecodePreset kPresetGatedOfNoFree = {2, 5, 0.80f, 0.25f, 1.20f, 0.0f, 0.0f, 0};
 
 } // namespace
 
@@ -1423,7 +1422,8 @@ int32_t BasilEngine::generate(
     auto t0 = std::chrono::steady_clock::now();
     {
         embed_tokens(x0.data(), p_len, ws_hidden.data());
-        run_backbone(ws_hidden.data(), p_len, 0, 0.0f, n_loops, true, nullptr, nullptr, rng);
+        const float sigma = 0.0f;
+        run_backbone(ws_hidden.data(), p_len, 0, &sigma, 1, n_loops, true, nullptr, nullptr, rng);
         st.forward_passes++;
     }
     auto t1 = std::chrono::steady_clock::now();
@@ -1469,16 +1469,28 @@ int32_t BasilEngine::generate(
     // position that is not committed and records its probability and the entropy of its
     // distribution (ws_drawn, ws_scores, ws_ent). The pass's loophole latent goes to
     // ws_latent_next; its input latent is ws_latent_cur when `with_latent`.
-    auto denoise = [&](int at_step, bool with_latent) {
-        const float sigma = -std::log(std::max(alphas[std::min(at_step, block_size - 1)], 1e-12f));
-        embed_tokens(xt.data(), block_size, ws_hidden.data());
-        run_backbone(ws_hidden.data(), block_size, lo, sigma, n_loops, false,
+    std::vector<int32_t> batch_drawn(static_cast<size_t>(kMaxBatchNodes) * block_size);
+    std::vector<float> batch_scores(batch_drawn.size()), batch_ent(batch_drawn.size());
+    auto denoise = [&](int at_step, bool with_latent, int n_nodes, const int* draft_pos, const int32_t* draft_tok) {
+        ensure_workspace(n_nodes * block_size, n_threads, lo + block_size, n_nodes);
+        float sigmas[kMaxBatchNodes];
+        std::vector<int32_t> node_xt = xt;
+        for (int ni = 0; ni < n_nodes; ++ni) {
+            if (ni > 0) node_xt[draft_pos[ni - 1]] = draft_tok[ni - 1];
+            sigmas[ni] = -std::log(std::max(alphas[std::min(at_step + ni, block_size - 1)], 1e-12f));
+            embed_tokens(node_xt.data(), block_size, ws_hidden.data() + static_cast<size_t>(ni) * block_size * dim);
+        }
+        run_backbone(ws_hidden.data(), n_nodes * block_size, lo, sigmas, n_nodes, n_loops, false,
                      with_latent ? ws_latent_cur.data() : nullptr, ws_latent_next.data(), rng);
         st.forward_passes++;
 
         ws_open_pos.clear();
-        for (int p = 0; p < n_valid; ++p) {
-            if (!frozen[p]) ws_open_pos.push_back(p);
+        for (int ni = 0; ni < n_nodes; ++ni) {
+            for (int p = 0; p < n_valid; ++p) {
+                bool open = !frozen[p];
+                for (int j = 0; j < ni && open; ++j) if (draft_pos[j] == p) open = false;
+                if (open) ws_open_pos.push_back(ni * block_size + p);
+            }
         }
         const int m_open = static_cast<int>(ws_open_pos.size());
 
@@ -1552,7 +1564,9 @@ int32_t BasilEngine::generate(
 
             auto& cands = ws_sample_cands[static_cast<size_t>(tid)];
             for (int oi = o0; oi < o1; ++oi) {
-                const int p = ws_open_pos[oi];
+                const int row = ws_open_pos[oi];
+                const int ni = row / block_size;
+                const int p = row % block_size;
                 float* lv = ws_open_logits.data() + static_cast<size_t>(oi) * static_cast<size_t>(vocab_size);
 
                 if (use_rep_pen) {
@@ -1560,6 +1574,14 @@ int32_t BasilEngine::generate(
                     for (int32_t pid : ws_penalty_ids) {
                         if (lv[pid] > 0.0f) lv[pid] /= rp;
                         else lv[pid] *= rp;
+                    }
+                    for (int j = 0; j < ni; ++j) {
+                        const int32_t pid = draft_tok[j];
+                        if (pid < 0 || pid >= vocab_size || pid == pad_token_id || is_stop_id(pid)) continue;
+                        if (std::find(ws_penalty_ids.begin(), ws_penalty_ids.end(), pid) != ws_penalty_ids.end()) continue;
+                        bool duplicate = false;
+                        for (int k = 0; k < j; ++k) if (draft_tok[k] == pid) duplicate = true;
+                        if (!duplicate) { if (lv[pid] > 0.0f) lv[pid] /= rp; else lv[pid] *= rp; }
                     }
                 }
 
@@ -1698,15 +1720,20 @@ int32_t BasilEngine::generate(
                     prob = (diff > -18.0f) ? (std::exp(diff) / sum_e) : 0.0f;
                 }
 
-                ws_drawn[p] = chosen;
-                ws_scores[p] = prob;
-                ws_ent[p] = entropy;
+                batch_drawn[row] = chosen;
+                batch_scores[row] = prob;
+                batch_ent[row] = entropy;
             }
         }
 
-        for (int p : ws_open_pos) {
-            preview_xt[p] = ws_drawn[p];
-            conf[p] = ws_scores[p];
+        if (n_nodes == 1 && !with_latent) {
+            for (int p : ws_open_pos) {
+                ws_drawn[p] = batch_drawn[p];
+                ws_scores[p] = batch_scores[p];
+                ws_ent[p] = batch_ent[p];
+                preview_xt[p] = ws_drawn[p];
+                conf[p] = ws_scores[p];
+            }
         }
     };
 
@@ -1790,7 +1817,7 @@ int32_t BasilEngine::generate(
             conf[i] = 0.0f;
         }
 
-        denoise(0, false);
+        denoise(0, false, 1, nullptr, nullptr);
         std::swap(ws_latent_cur, ws_latent_next);
         notify();
 
@@ -1857,46 +1884,47 @@ int32_t BasilEngine::generate(
                 if (frozen[draft_pos[j]]) { m = j; break; }
             }
 
-            // Verify the drafts one pass at a time. The pass for draft j sees the first j
-            // drafts committed at the next noise step; it accepts the draft when it would
-            // pick the same token there, or (gated) when it holds that token with low
-            // entropy and little less confidence than its own best pick. The reference
-            // runs these passes as one batch; here evaluation stops at the first
-            // rejection, so the last pass run is the next state.
-            bool adopt = false;
-            for (int j = 0; j <= m && n_open > 0 && !hit_stop && !aborted; ++j) {
-                denoise(step, true);
-                if (j == m) {
-                    adopt = true;
-                    notify();
-                    break;
-                }
-
+            if (n_open == 0 || hit_stop || aborted) continue;
+            const bool need_leaf = n_open > m;
+            const int n_nodes = need_leaf ? m + 1 : m;
+            denoise(step, true, n_nodes, draft_pos, draft_tok);
+            bool matched_all = true;
+            int next_node_idx = m;
+            for (int j = 0; j < m && n_open > 0 && !hit_stop && !aborted; ++j) {
+                const int offset = j * block_size;
                 int pred = -1;
                 float pred_score = -1.0f;
                 for (int p = 0; p < n_valid; ++p) {
-                    if (!frozen[p] && ws_scores[p] > pred_score) {
-                        pred_score = ws_scores[p];
+                    if (!frozen[p] && batch_scores[offset + p] > pred_score) {
+                        pred_score = batch_scores[offset + p];
                         pred = p;
                     }
                 }
                 const int dp = draft_pos[j];
+                if (frozen[dp]) { matched_all = false; next_node_idx = j; break; }
                 const int32_t dt = draft_tok[j];
-                const bool exact_ok = (pred == dp) && (ws_drawn[dp] == dt);
-                const bool gated_ok = (ws_drawn[dp] == dt) && (ws_ent[dp] <= preset.tau_of) &&
-                                      ((pred_score - ws_scores[dp]) <= preset.max_gap);
-                if (!exact_ok && !gated_ok) {
-                    adopt = true;
-                    notify();
-                    break;
-                }
-                commit(dp, dt, ws_scores[dp]);
+                const bool exact_ok = pred == dp && batch_drawn[offset + dp] == dt;
+                const bool gated_ok = batch_drawn[offset + dp] == dt && batch_ent[offset + dp] <= preset.tau_of &&
+                                      pred_score - batch_scores[offset + dp] <= preset.max_gap;
+                if (!exact_ok && !gated_ok) { matched_all = false; next_node_idx = j; break; }
+                commit(dp, dt, batch_scores[offset + dp]);
                 settle();
                 notify();
-                // A stop token committed this round pads out later positions, drafts included.
-                if (j + 1 < m && frozen[draft_pos[j + 1]]) m = j + 1;
             }
-            if (adopt) std::swap(ws_latent_cur, ws_latent_next);
+            if (n_open == 0 || hit_stop || aborted || (matched_all && !need_leaf)) continue;
+            const int offset = next_node_idx * block_size;
+            for (int p = 0; p < n_valid; ++p) {
+                if (!frozen[p]) {
+                    ws_drawn[p] = batch_drawn[offset + p];
+                    ws_scores[p] = batch_scores[offset + p];
+                    ws_ent[p] = batch_ent[offset + p];
+                    preview_xt[p] = ws_drawn[p];
+                    conf[p] = ws_scores[p];
+                }
+            }
+            std::memcpy(ws_latent_cur.data(), ws_latent_next.data() + static_cast<size_t>(offset) * dim,
+                        static_cast<size_t>(block_size) * dim * sizeof(float));
+            notify();
         }
 
         if (aborted || hit_stop) break;
@@ -1904,7 +1932,8 @@ int32_t BasilEngine::generate(
         // Extend the clean X0 cache with the finished block when more blocks follow.
         if ((b + 1) < n_gen_blocks) {
             embed_tokens(xt.data(), block_size, ws_hidden.data());
-            run_backbone(ws_hidden.data(), block_size, lo, 0.0f, n_loops, true, nullptr, nullptr, rng);
+            const float sigma = 0.0f;
+            run_backbone(ws_hidden.data(), block_size, lo, &sigma, 1, n_loops, true, nullptr, nullptr, rng);
             st.forward_passes++;
         }
     }

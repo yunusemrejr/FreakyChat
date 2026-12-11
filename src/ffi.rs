@@ -242,6 +242,21 @@ impl ReasoningLimit {
         }
         self.active
     }
+    /// Whether `generate_chat` should force-close an unfinished `<think>` block and continue
+    /// generating the answer: either because the reasoning budget ran out, or because the
+    /// first pass stopped (e.g. premature EOS) while still inside `<think>` with no answer yet.
+    fn should_force_close(&self, answer_count: i32, has_emitted: bool) -> bool {
+        self.closing || (self.active && answer_count == 0 && has_emitted)
+    }
+}
+
+fn continuation_fits_context(prompt_len: usize, first_len: usize, closing_len: usize, kv_capacity: usize) -> bool {
+    kv_capacity == 0
+        || prompt_len
+            .saturating_add(first_len)
+            .saturating_add(closing_len)
+            .saturating_add(2)
+            <= kv_capacity
 }
 
 #[cfg(test)]
@@ -257,6 +272,30 @@ fn reasoning_limit_stops_at_budget_but_honors_a_natural_close() {
             assert!(!limit.observe(3));
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn reasoning_limit_recovers_premature_eos_inside_think_and_checks_capacity() {
+    // Premature EOS while active with remaining budget and emitted reasoning tokens -> force close.
+    let mut limit = ReasoningLimit { open: 1, close: 2, active: true, remaining: 10, closing: false };
+    assert!(limit.observe(42));
+    assert!(limit.active && !limit.closing);
+    assert!(limit.should_force_close(0, true));
+    // Immediate EOS with zero emitted tokens -> do not force-close an empty generation.
+    assert!(!limit.should_force_close(0, false));
+    // Already emitted answer tokens before stopping -> do not force-close on premature EOS.
+    assert!(!limit.should_force_close(3, true));
+
+    // Once closed naturally, no forced close is needed.
+    assert!(limit.observe(2));
+    assert!(!limit.active && !limit.closing);
+    assert!(!limit.should_force_close(0, true));
+
+    // Context capacity guard: cap == 0 means unknown/unbounded; otherwise need room for +2 tokens.
+    assert!(continuation_fits_context(100, 50, 3, 0));
+    assert!(continuation_fits_context(100, 50, 3, 155));
+    assert!(!continuation_fits_context(100, 50, 3, 154));
 }
 
 /// How much of the cache may be reused for tokens known to the caller: `reported` is the
@@ -801,7 +840,7 @@ impl Engine {
         if answer_count == params.max_new_tokens {
             stats.stop_reason = 1; // FREAKY_STOP_MAX_TOKENS
         }
-        if !limit.closing {
+        if !limit.should_force_close(answer_count, !first_ids.is_empty()) {
             return Ok(stats);
         }
 
@@ -811,6 +850,10 @@ impl Engine {
             "\n</think>\n\n"
         };
         let closing = tok.encode_without_prefix(closing);
+        let cap = self.kv_capacity().max(0) as usize;
+        if !continuation_fits_context(prompt.len(), first_ids.len(), closing.len(), cap) {
+            return Ok(stats);
+        }
         let mut continued = Vec::with_capacity(prompt.len() + first_ids.len() + closing.len());
         continued.extend_from_slice(prompt);
         continued.extend(first_ids);

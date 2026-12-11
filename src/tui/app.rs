@@ -1154,25 +1154,38 @@ fn submit_user_message(app: &mut AppState, text: String, cmd_tx: &Sender<WorkerC
     generate_reply(app, cmd_tx, cancel_flag);
 }
 
-fn generate_reply(app: &mut AppState, cmd_tx: &Sender<WorkerCmd>, cancel_flag: &AtomicBool) -> bool {
-    // Build turn list with harness-level historical `<think>` pruning!
+fn build_prompt_turns(messages: &[ChatMessage], governor: &mut ContextGovernor) -> (Vec<ChatTurn>, usize) {
     let mut turns: Vec<ChatTurn> = Vec::new();
-    app.governor.pruned_think_tokens = 0;
+    governor.pruned_think_tokens = 0;
     let mut est_chars = 0usize;
-    for m in &app.messages {
+    for m in messages {
         match m.role {
             MessageRole::User => {
                 est_chars += m.content.len();
                 turns.push(ChatTurn { role: "user".into(), content: m.content.clone() });
             }
             MessageRole::Assistant => {
-                let cleaned = app.governor.prune_historical_thinking(&m.content);
+                let cleaned = governor.prune_historical_thinking(&m.content);
+                if cleaned.trim().is_empty() {
+                    if turns.last().is_some_and(|t| t.role == "user")
+                        && let Some(dropped) = turns.pop()
+                    {
+                        est_chars = est_chars.saturating_sub(dropped.content.len());
+                    }
+                    continue;
+                }
                 est_chars += cleaned.len();
                 turns.push(ChatTurn { role: "assistant".into(), content: cleaned });
             }
             MessageRole::System => {}
         }
     }
+    (turns, est_chars)
+}
+
+fn generate_reply(app: &mut AppState, cmd_tx: &Sender<WorkerCmd>, cancel_flag: &AtomicBool) -> bool {
+    // Build turn list with harness-level historical `<think>` pruning!
+    let (turns, est_chars) = build_prompt_turns(&app.messages, &mut app.governor);
 
     // Evaluate dynamic context governor BEFORE running the turn!
     let proj_tokens = (est_chars / 3).max(32);
@@ -1653,5 +1666,37 @@ mod tests {
         assert_eq!(app.messages[0].content, ENGINE_STOPPED);
         handle_key(&mut app, key, KeyModifiers::CONTROL, &tx, &cancel);
         assert!(app.should_quit);
+    }
+
+    #[test]
+    fn unanswered_reasoning_turns_are_omitted_from_prompt_history() {
+        let mut gov = ContextGovernor::new(&CpuInfo::detect());
+        let msg = |role, content: &str| ChatMessage {
+            role,
+            model_label: if role == MessageRole::User { "you".into() } else { "Basil-1B".into() },
+            content: content.into(),
+            meta_line: None,
+            accent_hint: None,
+        };
+        let messages = vec![
+            msg(MessageRole::User, "First question"),
+            msg(MessageRole::Assistant, "<think>plan</think>\nFirst answer"),
+            msg(MessageRole::User, "Cancelled question"),
+            msg(MessageRole::Assistant, "<think>cut off mid thought"),
+            msg(MessageRole::User, "Empty after think"),
+            msg(MessageRole::Assistant, "<think>done</think>\n   \n"),
+            msg(MessageRole::User, "Current question"),
+        ];
+        let (turns, est_chars) = build_prompt_turns(&messages, &mut gov);
+        let summary: Vec<(&str, &str)> = turns.iter().map(|t| (t.role.as_str(), t.content.as_str())).collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("user", "First question"),
+                ("assistant", "First answer"),
+                ("user", "Current question"),
+            ]
+        );
+        assert_eq!(est_chars, "First question".len() + "First answer".len() + "Current question".len());
     }
 }

@@ -12,6 +12,8 @@
 
 namespace freaky {
 
+constexpr int kMaxBatchNodes = 6;
+
 struct BasilWeight {
     const void* data = nullptr;
     GgmlType type = GGML_TYPE_BF16;
@@ -107,14 +109,14 @@ public:
     std::vector<float> ws_attn_out;
     std::vector<float> ws_proj_out;
     std::vector<float> ws_mlp_mid;
-    std::vector<float> ws_layer_mods;  // [n_layers * 6 * dim]
-    std::vector<float> ws_final_mod;   // [2 * dim]
+    std::vector<float> ws_layer_mods;  // [kMaxBatchNodes * n_layers * 6 * dim]
+    std::vector<float> ws_final_mod;   // [kMaxBatchNodes * 2 * dim]
     std::vector<BlockQ8Act> ws_act_q8; // [ws_seq_cap * (max(dim, mlp_dim) / 32)]
-    std::vector<float> ws_open_hidden; // [block_size * dim]
-    std::vector<float> ws_open_logits; // [block_size * vocab_size]
+    std::vector<float> ws_open_hidden; // [kMaxBatchNodes * block_size * dim]
+    std::vector<float> ws_open_logits; // [kMaxBatchNodes * block_size * vocab_size]
     std::vector<float> ws_attn_scores; // [n_threads * (x0_kv.max_ctx + ws_seq_cap)]
     std::vector<float> ws_latent_cur;  // [block_size * dim]
-    std::vector<float> ws_latent_next; // [block_size * dim]
+    std::vector<float> ws_latent_next; // [n_nodes * block_size * dim]
     std::vector<std::pair<int, int>> ws_schedule;
     std::vector<int> ws_open_pos;
     std::vector<int32_t> ws_drawn;
@@ -160,18 +162,19 @@ private:
     bool load_from_fcq(const std::string& fcq_path, uint64_t expected_src_size, std::string& err);
     bool load_from_safetensors(const std::string& st_path, std::string& err);
     void repack_weights();
-    void ensure_workspace(int seq, int n_threads, int min_rope_pos);
+    void ensure_workspace(int seq, int n_threads, int min_rope_pos, int n_nodes = 1);
 
     void compute_sigma_cond(float sigma, float* out_cond) const;
 
     // Run DiT backbone on a sequence [seq, dim] at positions [pos_offset .. pos_offset+seq)
     // If collect_kv == true: block-causal mask over x0_kv + current tokens, writes new K/V into x0_kv
-    // If collect_kv == false: attends over [0..x0_kv.used) + all `seq` tokens bidirectionally (denoising)
+    // If collect_kv == false: each node attends to the shared prefix and its own block.
     void run_backbone(
         float* hidden,
         int seq,
         int pos_offset,
-        float sigma,
+        const float* sigmas,
+        int n_nodes,
         int n_loops,
         bool collect_kv,
         const float* prev_latent,
