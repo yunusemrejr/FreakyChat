@@ -4,6 +4,8 @@
 #include "transformer_engine.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -12,9 +14,15 @@
 #include <fstream>
 #include <memory>
 #include <sstream>
+#include <stdexcept>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #if defined(_OPENMP)
 #include <omp.h>
@@ -28,9 +36,117 @@ struct FreakyEngine {
 
 namespace {
 
-void copy_err(const std::string& msg, char* buf, size_t len) {
+thread_local std::string last_error;
+thread_local bool last_error_unavailable = false;
+
+void copy_err(const char* msg, char* buf, size_t len) noexcept {
     if (!buf || len == 0) return;
-    std::snprintf(buf, len, "%s", msg.c_str());
+    std::snprintf(buf, len, "%s", msg);
+}
+
+void clear_error() noexcept {
+    last_error.clear();
+    last_error_unavailable = false;
+}
+
+void record_error(const char* msg, char* buf = nullptr, size_t len = 0) noexcept {
+    copy_err(msg, buf, len);
+    try {
+        last_error = msg;
+    } catch (...) {
+        last_error_unavailable = true;
+    }
+}
+
+void record_exception(char* buf = nullptr, size_t len = 0) noexcept {
+    try {
+        throw;
+    } catch (const std::exception& e) {
+        record_error(e.what(), buf, len);
+    } catch (...) {
+        record_error("Unknown C++ exception", buf, len);
+    }
+}
+
+const freaky::TransformerEngine& require_ar(const FreakyEngine* engine) {
+    if (!engine || engine->is_basil || !engine->ar) {
+        throw std::invalid_argument("An autoregressive engine is required");
+    }
+    return *engine->ar;
+}
+
+void validate_kv_quant(int32_t quant) {
+    if (quant != FREAKY_KV_F16 && quant != FREAKY_KV_Q8_0) {
+        throw std::invalid_argument("Invalid KV quantization");
+    }
+}
+
+using SnapshotHeader = std::array<uint8_t, 36>;
+
+uint64_t read_le(const uint8_t* bytes, unsigned width) {
+    uint64_t value = 0;
+    for (unsigned i = 0; i < width; ++i) value |= static_cast<uint64_t>(bytes[i]) << (8 * i);
+    return value;
+}
+
+void write_le(uint8_t* bytes, unsigned width, uint64_t value) {
+    for (unsigned i = 0; i < width; ++i) bytes[i] = static_cast<uint8_t>(value >> (8 * i));
+}
+
+uint64_t model_fingerprint(const FreakyModelInfo& info) {
+    uint64_t hash = 14695981039346656037ULL;
+    auto append = [&](uint64_t value, unsigned width) {
+        for (unsigned i = 0; i < width; ++i) {
+            hash = (hash ^ static_cast<uint8_t>(value >> (i * 8))) * 1099511628211ULL;
+        }
+    };
+    append(info.vocab_size, 4);
+    append(info.hidden_size, 4);
+    append(info.n_layers, 4);
+    append(info.weights_bytes, 8);
+    return hash;
+}
+
+SnapshotHeader snapshot_header(const freaky::TransformerEngine& ar, uint32_t used) {
+    SnapshotHeader header{'F', 'C', 'K', 'V'};
+    write_le(header.data() + 4, 4, 1);
+    write_le(header.data() + 8, 4, ar.kv.n_layers);
+    write_le(header.data() + 12, 4, ar.kv.n_kv_heads);
+    write_le(header.data() + 16, 4, ar.kv.head_dim);
+    write_le(header.data() + 20, 4, ar.kv.quant);
+    write_le(header.data() + 24, 4, used);
+    write_le(header.data() + 28, 8, model_fingerprint(ar.info));
+    return header;
+}
+
+struct FileCloser {
+    void operator()(std::FILE* file) const noexcept { std::fclose(file); }
+};
+using File = std::unique_ptr<std::FILE, FileCloser>;
+
+[[noreturn]] void io_error(const char* msg, int code = errno) {
+    throw std::system_error(code ? code : EIO, std::generic_category(), msg);
+}
+
+File file_stream(int fd, const char* mode) {
+    std::FILE* stream = fdopen(fd, mode);
+    if (!stream) {
+        const int code = errno;
+        close(fd);
+        io_error("Open KV snapshot stream", code);
+    }
+    return File(stream);
+}
+
+void write_snapshot(std::FILE* file, const void* data, size_t len) {
+    if (std::fwrite(data, 1, len, file) != len) io_error("Write KV snapshot");
+}
+
+void read_snapshot(std::FILE* file, void* data, size_t len) {
+    if (std::fread(data, 1, len, file) != len) {
+        if (std::ferror(file)) io_error("Read KV snapshot");
+        throw std::runtime_error("Short read from KV snapshot");
+    }
 }
 
 void read_linux_ram(uint64_t& total_b, uint64_t& avail_b) {
@@ -71,8 +187,13 @@ std::string read_cpu_model_name() {
 
 extern "C" {
 
-void freaky_detect_cpu(FreakyCpuInfo* out) {
-    if (!out) return;
+const char* freaky_last_error(void) {
+    return last_error_unavailable ? "Unable to allocate storage for C++ error" : last_error.c_str();
+}
+
+void freaky_detect_cpu(FreakyCpuInfo* out) try {
+    clear_error();
+    if (!out) throw std::invalid_argument("Missing CPU info output");
     std::memset(out, 0, sizeof(*out));
     std::string name = read_cpu_model_name();
     std::snprintf(out->model_name, sizeof(out->model_name), "%s", name.c_str());
@@ -87,14 +208,24 @@ void freaky_detect_cpu(FreakyCpuInfo* out) {
     out->has_avx512 = __builtin_cpu_supports("avx512f") ? 1 : 0;
 #endif
     read_linux_ram(out->total_ram_bytes, out->avail_ram_bytes);
+} catch (...) {
+    if (out) *out = {};
+    record_exception();
 }
 
-void freaky_set_num_threads(int32_t n_threads) {
+void freaky_set_num_threads(int32_t n_threads) try {
+    clear_error();
     freaky::set_engine_threads(n_threads);
+} catch (...) {
+    record_exception();
 }
 
-int32_t freaky_get_num_threads(void) {
+int32_t freaky_get_num_threads(void) try {
+    clear_error();
     return freaky::get_engine_threads();
+} catch (...) {
+    record_exception();
+    return -1;
 }
 
 FreakyEngine* freaky_load_gguf(
@@ -104,26 +235,22 @@ FreakyEngine* freaky_load_gguf(
     int32_t n_threads,
     char* err_buf,
     size_t err_buf_len
-) {
-    try {
-        if (!gguf_path) { copy_err("Null gguf_path", err_buf, err_buf_len); return nullptr; }
-        freaky::set_engine_threads(n_threads);
-        auto eng = std::make_unique<FreakyEngine>();
-        eng->is_basil = false;
-        eng->ar = std::make_unique<freaky::TransformerEngine>();
-        std::string err;
-        if (!eng->ar->load(gguf_path, n_ctx, static_cast<FreakyKvQuant>(kv_quant), err)) {
-            copy_err(err, err_buf, err_buf_len);
-            return nullptr;
-        }
-        return eng.release();
-    } catch (const std::exception& e) {
-        copy_err(e.what(), err_buf, err_buf_len);
-        return nullptr;
-    } catch (...) {
-        copy_err("Unknown C++ exception in freaky_load_gguf", err_buf, err_buf_len);
+) try {
+    clear_error();
+    if (!gguf_path) throw std::invalid_argument("Null gguf_path");
+    validate_kv_quant(kv_quant);
+    freaky::set_engine_threads(n_threads);
+    auto eng = std::make_unique<FreakyEngine>();
+    eng->ar = std::make_unique<freaky::TransformerEngine>();
+    std::string err;
+    if (!eng->ar->load(gguf_path, n_ctx, static_cast<FreakyKvQuant>(kv_quant), err)) {
+        record_error(err.c_str(), err_buf, err_buf_len);
         return nullptr;
     }
+    return eng.release();
+} catch (...) {
+    record_exception(err_buf, err_buf_len);
+    return nullptr;
 }
 
 FreakyEngine* freaky_load_basil(
@@ -135,26 +262,25 @@ FreakyEngine* freaky_load_basil(
     void* progress_user_data,
     char* err_buf,
     size_t err_buf_len
-) {
-    try {
-        if (!model_dir) { copy_err("Null model_dir", err_buf, err_buf_len); return nullptr; }
-        freaky::set_engine_threads(n_threads);
-        auto eng = std::make_unique<FreakyEngine>();
-        eng->is_basil = true;
-        eng->basil = std::make_unique<freaky::BasilEngine>();
-        std::string err;
-        if (!eng->basil->load(model_dir, n_ctx, static_cast<FreakyBasilQuant>(basil_quant), progress_cb, progress_user_data, err)) {
-            copy_err(err, err_buf, err_buf_len);
-            return nullptr;
-        }
-        return eng.release();
-    } catch (const std::exception& e) {
-        copy_err(e.what(), err_buf, err_buf_len);
-        return nullptr;
-    } catch (...) {
-        copy_err("Unknown C++ exception in freaky_load_basil", err_buf, err_buf_len);
+) try {
+    clear_error();
+    if (!model_dir) throw std::invalid_argument("Null model_dir");
+    if (basil_quant < FREAKY_BASIL_Q4_0 || basil_quant > FREAKY_BASIL_BF16) {
+        throw std::invalid_argument("Invalid Basil weight quantization");
+    }
+    freaky::set_engine_threads(n_threads);
+    auto eng = std::make_unique<FreakyEngine>();
+    eng->is_basil = true;
+    eng->basil = std::make_unique<freaky::BasilEngine>();
+    std::string err;
+    if (!eng->basil->load(model_dir, n_ctx, static_cast<FreakyBasilQuant>(basil_quant), progress_cb, progress_user_data, err)) {
+        record_error(err.c_str(), err_buf, err_buf_len);
         return nullptr;
     }
+    return eng.release();
+} catch (...) {
+    record_exception(err_buf, err_buf_len);
+    return nullptr;
 }
 
 void freaky_free(FreakyEngine* engine) {
@@ -170,13 +296,16 @@ void freaky_get_model_info(const FreakyEngine* engine, FreakyModelInfo* out) {
     }
 }
 
-char* freaky_gguf_export_tokenizer_json(const FreakyEngine* engine) {
-    if (!engine || engine->is_basil || !engine->ar) return nullptr;
-    std::string json = engine->ar->gguf.export_tokenizer_json();
+char* freaky_gguf_export_tokenizer_json(const FreakyEngine* engine) try {
+    clear_error();
+    const std::string json = require_ar(engine).gguf.export_tokenizer_json();
     char* out = static_cast<char*>(std::malloc(json.size() + 1));
-    if (!out) return nullptr;
-    std::memcpy(out, json.data(), json.size() + 1);
+    if (!out) throw std::bad_alloc();
+    std::memcpy(out, json.c_str(), json.size() + 1);
     return out;
+} catch (...) {
+    record_exception();
+    return nullptr;
 }
 
 void freaky_free_string(char* s) {
@@ -210,33 +339,119 @@ uint64_t freaky_kv_bytes(const FreakyEngine* engine) {
     return 0;
 }
 
-int32_t freaky_kv_compact(FreakyEngine* engine, int32_t sink_tokens, int32_t keep_recent) {
-    if (!engine) return -1;
-    if (engine->is_basil && engine->basil) {
-        // Basil clean-stream cache resets on next turn or compacts by block boundary
-        return engine->basil->x0_kv.used;
-    }
-    if (engine->ar) return engine->ar->compact_kv(sink_tokens, keep_recent);
+int32_t freaky_kv_remove_range(FreakyEngine* engine, int32_t start, int32_t end) try {
+    clear_error();
+    const auto& ar = require_ar(engine);
+    return engine->ar->kv.remove_range(start, end, ar.rope_dim, ar.rope_theta, ar.rope_norm_interleaved);
+} catch (...) {
+    record_exception();
     return -1;
 }
 
-int32_t freaky_kv_resize(FreakyEngine* engine, int32_t new_ctx, int32_t kv_quant) {
-    if (!engine) return -1;
+int32_t freaky_kv_resize(FreakyEngine* engine, int32_t new_ctx, int32_t kv_quant) try {
+    clear_error();
+    if (!engine) throw std::invalid_argument("Null engine");
+    validate_kv_quant(kv_quant);
+    const auto quant = static_cast<FreakyKvQuant>(kv_quant);
     if (engine->is_basil && engine->basil) {
-        int aligned = (std::max(256, new_ctx) / engine->basil->block_size) * engine->basil->block_size;
-        engine->basil->x0_kv.allocate(engine->basil->info.n_logical_layers, aligned,
-                                      engine->basil->n_heads, engine->basil->head_dim,
-                                      static_cast<FreakyKvQuant>(kv_quant));
-        engine->basil->build_rope_table(aligned);
-        engine->basil->info.active_context = aligned;
-        engine->basil->info.kv_quant = kv_quant;
-        engine->basil->info.kv_cache_bytes = engine->basil->x0_kv.bytes();
+        auto& basil = *engine->basil;
+        if (new_ctx < 256 || new_ctx > basil.info.max_context) {
+            throw std::invalid_argument("KV capacity must be between 256 and " + std::to_string(basil.info.max_context));
+        }
+        const int aligned = new_ctx - new_ctx % basil.block_size;
+        if (aligned != basil.x0_kv.max_ctx || quant != basil.x0_kv.quant) {
+            // Basil grows its RoPE table in ensure_workspace before its next forward.
+            basil.x0_kv = basil.x0_kv.resized(aligned, quant);
+            basil.info.active_context = aligned;
+            basil.info.kv_quant = kv_quant;
+            basil.info.kv_cache_bytes = basil.x0_kv.bytes();
+        }
         return aligned;
     }
-    if (engine->ar) {
-        engine->ar->resize_kv(new_ctx, static_cast<FreakyKvQuant>(kv_quant));
-        return engine->ar->kv.max_ctx;
+    require_ar(engine);
+    return engine->ar->resize_kv(new_ctx, quant);
+} catch (...) {
+    record_exception();
+    return -1;
+}
+
+int32_t freaky_kv_save(const FreakyEngine* engine, const char* path) try {
+    clear_error();
+    const auto& ar = require_ar(engine);
+    if (!path || !*path) throw std::invalid_argument("Missing KV snapshot path");
+    const std::string tmp = std::string(path) + ".tmp";
+    const int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) io_error("Create temporary KV snapshot");
+    try {
+        auto file = file_stream(fd, "wb");
+        const auto header = snapshot_header(ar, ar.kv.used);
+        write_snapshot(file.get(), header.data(), header.size());
+        const size_t len = ar.kv.used * ar.kv.slot_bytes();
+        if (len != 0) {
+            for (int l = 0; l < ar.kv.n_layers; ++l) {
+                const auto [k, v] = ar.kv.layer_data(l);
+                write_snapshot(file.get(), k, len);
+                write_snapshot(file.get(), v, len);
+            }
+        }
+        if (std::fclose(file.release()) != 0) io_error("Close KV snapshot");
+        if (std::rename(tmp.c_str(), path) != 0) io_error("Rename KV snapshot");
+    } catch (...) {
+        unlink(tmp.c_str());
+        throw;
     }
+    return 0;
+} catch (...) {
+    record_exception();
+    return -1;
+}
+
+int32_t freaky_kv_load(FreakyEngine* engine, const char* path) try {
+    clear_error();
+    const auto& ar = require_ar(engine);
+    if (!path || !*path) throw std::invalid_argument("Missing KV snapshot path");
+    const int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) io_error("Open KV snapshot");
+    auto file = file_stream(fd, "rb");
+    struct stat st{};
+    if (fstat(fd, &st) != 0) io_error("Stat KV snapshot");
+    if (!S_ISREG(st.st_mode)) throw std::invalid_argument("KV snapshot must be a regular file");
+
+    SnapshotHeader header{};
+    read_snapshot(file.get(), header.data(), header.size());
+    const auto used = static_cast<uint32_t>(read_le(header.data() + 24, 4));
+    if (used > static_cast<uint32_t>(ar.kv.max_ctx) || header != snapshot_header(ar, used)) {
+        throw std::runtime_error("KV snapshot header does not match the model or available capacity");
+    }
+
+    // The allocated cache bounds both payload products; validate before allocating.
+    const size_t len = used * ar.kv.slot_bytes();
+    const size_t payload = len * ar.kv.n_layers * 2;
+    if (st.st_size < static_cast<off_t>(header.size()) ||
+        static_cast<uint64_t>(st.st_size) - header.size() != payload) {
+        throw std::runtime_error("KV snapshot file size does not match its header");
+    }
+    std::vector<uint8_t> data(payload);
+    if (payload != 0) read_snapshot(file.get(), data.data(), payload);
+    if (std::fgetc(file.get()) != EOF || std::ferror(file.get())) {
+        throw std::runtime_error("KV snapshot changed while being read");
+    }
+    if (std::fclose(file.release()) != 0) io_error("Close KV snapshot");
+
+    auto& kv = engine->ar->kv;
+    if (len != 0) {
+        const uint8_t* src = data.data();
+        for (int l = 0; l < kv.n_layers; ++l) {
+            const auto [k, v] = kv.layer_data(l);
+            std::memcpy(k, src, len);
+            std::memcpy(v, src + len, len);
+            src += len * 2;
+        }
+    }
+    kv.used = static_cast<int32_t>(used);
+    return kv.used;
+} catch (...) {
+    record_exception();
     return -1;
 }
 
@@ -249,13 +464,26 @@ int32_t freaky_generate_ar(
     FreakyTokenCallback cb,
     void* user_data,
     FreakyGenStats* out_stats
-) {
-    try {
-        if (!engine || engine->is_basil || !engine->ar || !params) return -1;
-        return engine->ar->generate(prompt_tokens, n_prompt, kv_prefix_keep, *params, cb, user_data, out_stats);
-    } catch (...) {
-        return -1;
+) try {
+    clear_error();
+    const auto& ar = require_ar(engine);
+    if (!params || !prompt_tokens || n_prompt <= 0) {
+        throw std::invalid_argument("AR generation requires parameters and a nonempty prompt");
     }
+    if (n_prompt > ar.kv.max_ctx - 1) {
+        throw std::invalid_argument("prompt of " + std::to_string(n_prompt) + " tokens does not fit the " +
+                                    std::to_string(ar.kv.max_ctx) + "-token context");
+    }
+    for (int i = 0; i < n_prompt; ++i) {
+        if (prompt_tokens[i] < 0 || prompt_tokens[i] >= ar.vocab_size) {
+            throw std::invalid_argument("Prompt token ID out of range at index " + std::to_string(i));
+        }
+    }
+    return engine->ar->generate(prompt_tokens, n_prompt, kv_prefix_keep, *params, cb, user_data, out_stats);
+} catch (...) {
+    if (engine && engine->ar) engine->ar->kv.clear();
+    record_exception();
+    return -1;
 }
 
 int32_t freaky_generate_basil(
@@ -267,16 +495,21 @@ int32_t freaky_generate_basil(
     FreakyDiffusionCallback diff_cb,
     void* user_data,
     FreakyGenStats* out_stats
-) {
-    try {
-        if (!engine || !engine->is_basil || !engine->basil || !params) return -1;
-        return engine->basil->generate(prompt_tokens, n_prompt, *params, commit_cb, diff_cb, user_data, out_stats);
-    } catch (...) {
-        return -1;
+) try {
+    clear_error();
+    if (!engine || !engine->is_basil || !engine->basil || !params || !prompt_tokens || n_prompt <= 0) {
+        throw std::invalid_argument("Basil generation requires a Basil engine, parameters and a nonempty prompt");
     }
+    const int32_t result = engine->basil->generate(prompt_tokens, n_prompt, *params, commit_cb, diff_cb, user_data, out_stats);
+    if (result < 0) record_error("Basil generation failed");
+    return result;
+} catch (...) {
+    record_exception();
+    return -1;
 }
 
-double freaky_benchmark_simd(int32_t n_threads) {
+double freaky_benchmark_simd(int32_t n_threads) try {
+    clear_error();
     freaky::set_engine_threads(n_threads);
     const int t_used = freaky::get_engine_threads();
 
@@ -431,9 +664,13 @@ double freaky_benchmark_simd(int32_t n_threads) {
     std::fflush(stdout);
 
     return gflops_q4_0;
+} catch (...) {
+    record_exception();
+    return -1.0;
 }
 
-int32_t freaky_run_self_tests(char* report_buf, size_t report_buf_len) {
+int32_t freaky_run_self_tests(char* report_buf, size_t report_buf_len) try {
+    clear_error();
     using namespace freaky;
     std::ostringstream oss;
     int fails = 0;
@@ -571,7 +808,7 @@ int32_t freaky_run_self_tests(char* report_buf, size_t report_buf_len) {
         float dot_before = kv.dot_k(0, 15, 0, q19.data());
 
         // Compact: keep sink=4, recent=8 (old 12..19 moves to 4..11; old 15 -> new 7; old 19 -> new 11; distance still 4!)
-        int new_len = kv.compact(4, 8, 64, 10000.0f, true);
+        int new_len = kv.remove_range(4, 12, 64, 10000.0f, true);
         std::vector<float> q11 = q;
         apply_rope_single(q11.data(), 1, 64, 64, 11, 10000.0f, true);
         float dot_after = kv.dot_k(0, 7, 0, q11.data());
@@ -582,6 +819,147 @@ int32_t freaky_run_self_tests(char* report_buf, size_t report_buf_len) {
         } else {
             oss << "PASS Q8_0 KV RoPE-shifted sink compaction (new_len=" << new_len << ", rel_err=" << err << ")\n";
         }
+    }
+
+    auto check = [&](bool ok, const char* name) {
+        if (!ok) ++fails;
+        oss << (ok ? "PASS " : "FAIL ") << name << '\n';
+    };
+    auto same_prefix = [](const KvCache& a, const KvCache& b, int length) {
+        if (a.quant != b.quant || a.n_layers != b.n_layers || a.slot_bytes() != b.slot_bytes() ||
+            a.used < length || b.used < length) return false;
+        const size_t len = length * a.slot_bytes();
+        for (int l = 0; l < a.n_layers; ++l) {
+            const auto [ak, av] = a.layer_data(l);
+            const auto [bk, bv] = b.layer_data(l);
+            if (std::memcmp(ak, bk, len) || std::memcmp(av, bv, len)) return false;
+        }
+        return true;
+    };
+
+    {
+        FreakyEngine engine;
+        engine.ar = std::make_unique<TransformerEngine>();
+        auto& ar = *engine.ar;
+        ar.info.max_context = 512;
+        ar.n_heads = 4;
+        ar.rope_dim = 64;
+        ar.rope_norm_interleaved = false;
+        ar.vocab_size = ar.info.vocab_size = 32;
+        auto& kv = ar.kv;
+        kv.allocate(2, 320, 2, 64, FREAKY_KV_Q8_0);
+        KvCache reference;
+        reference.allocate(2, 320, 2, 64, FREAKY_KV_Q8_0);
+        std::array<float, 128> k{}, v{}, ref_k{}, got_k{};
+        constexpr int start = 19, end = 25, count = 286;
+        for (int l = 0; l < kv.n_layers; ++l) {
+            for (int p = 0; p < count; ++p) {
+                for (int i = 0; i < 128; ++i) {
+                    k[i] = std::sin((l + p + i) * 0.13f);
+                    v[i] = std::cos((3 * l + p + i) * 0.08f);
+                }
+                if (p < start || p >= end) {
+                    const int dst = p < start ? p : p - (end - start);
+                    ref_k = k;
+                    apply_rope_single(ref_k.data(), 2, 64, 64, dst, ar.rope_theta, false);
+                    reference.store(l, dst, ref_k.data(), v.data());
+                }
+                apply_rope_single(k.data(), 2, 64, 64, p, ar.rope_theta, false);
+                kv.store(l, p, k.data(), v.data());
+            }
+        }
+        kv.used = count;
+        reference.used = count - (end - start);
+        const bool removed = freaky_kv_remove_range(&engine, start, end) == reference.used;
+        bool values_equal = true;
+        float max_error = 0.0f;
+        constexpr size_t blocks = 4;
+        for (int l = 0; l < kv.n_layers; ++l) {
+            const size_t offset = static_cast<size_t>(l) * kv.max_ctx * blocks;
+            for (int p = 0; p < reference.used; ++p) {
+                const size_t slot = offset + p * blocks;
+                kv_dequantize_q8_0(kv.k_q8.data() + slot, got_k.data(), 128);
+                kv_dequantize_q8_0(reference.k_q8.data() + slot, ref_k.data(), 128);
+                for (int i = 0; i < 128; ++i) max_error = std::max(max_error, std::fabs(got_k[i] - ref_k[i]));
+                values_equal &= std::memcmp(kv.v_q8.data() + slot, reference.v_q8.data() + slot,
+                                            blocks * sizeof(BlockQ8_0)) == 0;
+            }
+        }
+        // Includes quantization of the original key, shifted key, and reference.
+        check(removed && values_equal && max_error < 0.021f, "KV remove_range middle matches fresh RoPE and V");
+        oss << "  Maximum Q8 key error: " << max_error << '\n';
+
+        const auto original = kv;
+        const bool no_op = freaky_kv_remove_range(&engine, start, start) == original.used &&
+                           same_prefix(kv, original, original.used);
+        const bool invalid = freaky_kv_remove_range(&engine, -1, 2) == -1 && *freaky_last_error() &&
+                             freaky_kv_remove_range(&engine, 4, 3) == -1 &&
+                             freaky_kv_remove_range(&engine, 0, original.used + 1) == -1 &&
+                             kv.used == original.used && same_prefix(kv, original, original.used);
+        const bool tail = freaky_kv_remove_range(&engine, original.used - 1, original.used) == original.used - 1 &&
+                          same_prefix(kv, original, original.used - 1);
+        check(no_op && invalid && tail, "KV remove_range empty, tail and invalid ranges");
+        kv.used = original.used;
+
+        const bool grow = freaky_kv_resize(&engine, 512, FREAKY_KV_Q8_0) == 512 &&
+                          kv.used == original.used && same_prefix(kv, original, original.used);
+        const bool shrink = freaky_kv_resize(&engine, 256, FREAKY_KV_Q8_0) == 256 &&
+                            kv.used == 256 && same_prefix(kv, original, 256);
+        const bool reject_resize = freaky_kv_resize(&engine, 255, FREAKY_KV_Q8_0) == -1 &&
+                                   freaky_kv_resize(&engine, 513, FREAKY_KV_Q8_0) == -1 &&
+                                   kv.max_ctx == 256 && kv.used == 256 && same_prefix(kv, original, 256);
+        check(grow && shrink && reject_resize, "KV resize preserves prefix on grow and shrink");
+
+        char dir[] = "/tmp/freakychat-kv-XXXXXX";
+        if (!mkdtemp(dir)) io_error("Create KV self-test directory");
+        struct TestFile {
+            const char* dir;
+            char path[64];
+            ~TestFile() { unlink(path); rmdir(dir); }
+        } test_file{dir, {}};
+        std::snprintf(test_file.path, sizeof(test_file.path), "%s/cache.fckv", dir);
+        const char* path = test_file.path;
+        const bool saved = freaky_kv_save(&engine, path) == 0;
+        freaky_kv_clear(&engine);
+        std::fill(kv.k_q8.begin(), kv.k_q8.end(), BlockQ8_0{});
+        std::fill(kv.v_q8.begin(), kv.v_q8.end(), BlockQ8_0{});
+        check(saved && freaky_kv_load(&engine, path) == 256 && same_prefix(kv, original, 256),
+              "KV snapshot save-clear-load byte equality");
+        ++ar.info.weights_bytes;
+        const bool wrong_model = freaky_kv_load(&engine, path) == -1 && *freaky_last_error();
+        --ar.info.weights_bytes;
+        const bool short_file = truncate(path, 39) == 0 && freaky_kv_load(&engine, path) == -1 && *freaky_last_error();
+        check(wrong_model && short_file && kv.used == 256 && same_prefix(kv, original, 256),
+              "KV snapshot mismatch and short file leave the cache unchanged");
+        check(freaky_kv_resize(&engine, 256, FREAKY_KV_F16) == 256 && kv.used == 0 && kv.quant == FREAKY_KV_F16,
+              "KV resize clears on quantization change");
+
+        uint8_t cancel = 1;
+        FreakyGenParams params{};
+        params.cancel_flag = &cancel;
+        FreakyGenStats stats{};
+        int32_t token = 3;
+        const bool cancelled = freaky_generate_ar(&engine, &token, 1, 0, &params, nullptr, nullptr, &stats) == 0 &&
+                               stats.stop_reason == FREAKY_STOP_ABORTED && stats.kv_used_tokens == 0 &&
+                               stats.kv_capacity_tokens == 256 && !*freaky_last_error();
+        token = ar.vocab_size;
+        const bool invalid_token = freaky_generate_ar(&engine, &token, 1, 0, &params, nullptr, nullptr, &stats) == -1 &&
+                                   std::strstr(freaky_last_error(), "token ID out of range");
+        const std::array<int32_t, 256> too_long{};
+        const bool oversized = freaky_generate_ar(&engine, too_long.data(), 256, 0, &params, nullptr, nullptr, &stats) == -1 &&
+                               std::strcmp(freaky_last_error(), "prompt of 256 tokens does not fit the 256-token context") == 0;
+        check(cancelled && invalid_token && oversized && kv.used == 0, "AR prefill cancellation and prompt validation");
+    }
+    {
+        KvCache kv;
+        kv.allocate(44, 3000, 8, 128, FREAKY_KV_Q8_0);
+        kv.used = 3000;
+        std::fill(kv.k_q8.begin(), kv.k_q8.end(), BlockQ8_0{fp32_to_fp16(0.01f), {32, -32}});
+        const auto t0 = std::chrono::steady_clock::now();
+        const int used = kv.remove_range(1000, 2000, 128, 10000.0f, true);
+        const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0);
+        check(used == 2000, "KV remove_range 3000 -> 2000 at Nanbeige dimensions");
+        oss << "  KV remove_range elapsed: " << elapsed.count() << " ms\n";
     }
 
     // 5. RepackedQ4_0x8 and RepackedQ8_0x8 batched GEMM (M=32) vs scalar reference (rel_err < 1e-2)
@@ -845,9 +1223,12 @@ int32_t freaky_run_self_tests(char* report_buf, size_t report_buf_len) {
         }
     }
 
-    std::string rep = oss.str();
-    copy_err(rep, report_buf, report_buf_len);
+    copy_err(oss.str().c_str(), report_buf, report_buf_len);
+    if (fails != 0) record_error("One or more engine self-tests failed");
     return fails;
+} catch (...) {
+    record_exception(report_buf, report_buf_len);
+    return -1;
 }
 
 } // extern "C"

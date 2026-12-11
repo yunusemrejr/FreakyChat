@@ -89,7 +89,15 @@ typedef struct FreakyGenParams {
     float basil_conf_thresh;  // 0.0 = preset default
     int32_t stop_tokens[8];
     int32_t n_stop_tokens;
+    const uint8_t* cancel_flag; // Optional; nonzero aborts AR generation. Access atomically.
 } FreakyGenParams;
+
+typedef enum FreakyStopReason {
+    FREAKY_STOP_EOS = 0,
+    FREAKY_STOP_MAX_TOKENS = 1,
+    FREAKY_STOP_ABORTED = 2,
+    FREAKY_STOP_CONTEXT_FULL = 3
+} FreakyStopReason;
 
 typedef struct FreakyGenStats {
     int32_t prompt_tokens;
@@ -99,9 +107,9 @@ typedef struct FreakyGenStats {
     double tokens_per_sec;
     int32_t kv_used_tokens;
     int32_t kv_capacity_tokens;
-    int32_t kv_compactions;
+    int32_t kv_compactions;  // Basil prompt pruning; always zero for AR
     int32_t forward_passes;
-    int32_t stopped_by_user;
+    int32_t stop_reason;     // FreakyStopReason
 } FreakyGenStats;
 
 // Callback for autoregressive token streaming. Return 0 to continue, non-zero to abort.
@@ -164,13 +172,21 @@ int32_t freaky_kv_used(const FreakyEngine* engine);
 int32_t freaky_kv_capacity(const FreakyEngine* engine);
 uint64_t freaky_kv_bytes(const FreakyEngine* engine);
 
-// Attention-sink + sliding-window KV compaction:
-// Keeps [0 .. sink_tokens) and the most recent `keep_recent` tokens, shifting RoPE positions cleanly.
-// Returns new KV length, or -1 on error.
-int32_t freaky_kv_compact(FreakyEngine* engine, int32_t sink_tokens, int32_t keep_recent);
+// Remove [start, end) from the AR KV cache and re-rotate shifted keys.
+// Returns the new used count, or -1 on error.
+int32_t freaky_kv_remove_range(FreakyEngine* engine, int32_t start, int32_t end);
 
-// Dynamically resize KV cache capacity (preserves prefix up to min(used, new_ctx))
+// Resize KV capacity; preserve the prefix up to the new capacity if quantization is unchanged.
+// Returns the new capacity, or -1 on error.
 int32_t freaky_kv_resize(FreakyEngine* engine, int32_t new_ctx, int32_t kv_quant);
+
+// Save/restore an AR KV snapshot. Save returns 0; load returns the restored used count.
+// On error either returns -1, and load leaves the cache unchanged.
+int32_t freaky_kv_save(const FreakyEngine* engine, const char* path);
+int32_t freaky_kv_load(FreakyEngine* engine, const char* path);
+
+// Last error on this thread (empty if none); copy before another fallible API call.
+const char* freaky_last_error(void);
 
 // Autoregressive generation (Nanbeige4.3-3B, Llama, Qwen2/3, Mistral, etc.)
 int32_t freaky_generate_ar(

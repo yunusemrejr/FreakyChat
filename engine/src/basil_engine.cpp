@@ -1720,7 +1720,7 @@ int32_t BasilEngine::generate(
                                        committed_total, st.generated_tokens, user_data);
                 if (stop_req != 0) {
                     aborted = true;
-                    st.stopped_by_user = 1;
+                    st.stop_reason = FREAKY_STOP_ABORTED;
                     break;
                 }
             }
@@ -1742,11 +1742,12 @@ int32_t BasilEngine::generate(
                 int stop_req = commit_cb(tid, 0, user_data);
                 if (stop_req != 0) {
                     aborted = true;
-                    st.stopped_by_user = 1;
+                    st.stop_reason = FREAKY_STOP_ABORTED;
                     break;
                 }
             }
             if (st.generated_tokens >= budget) {
+                st.stop_reason = budget < max_new ? FREAKY_STOP_CONTEXT_FULL : FREAKY_STOP_MAX_TOKENS;
                 hit_stop = true;
                 break;
             }
